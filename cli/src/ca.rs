@@ -47,38 +47,100 @@ impl LegacyStore for PlatformLegacyStore {
 #[cfg(target_os = "macos")]
 fn read_legacy(account: &str) -> Result<Option<String>, Box<dyn Error>> {
     let output = std::process::Command::new("security")
-        .args(["find-generic-password", "-s", KEYRING_SERVICE, "-a", account, "-w"])
+        .args([
+            "find-generic-password",
+            "-s",
+            KEYRING_SERVICE,
+            "-a",
+            account,
+            "-w",
+        ])
         .output()?;
     if !output.status.success() {
         return Ok(None);
     }
     let raw = String::from_utf8(output.stdout)?;
-    let trimmed = raw.trim();
-    if is_hex_encoding(trimmed) {
-        let bytes: Result<Vec<u8>, _> = (0..trimmed.len())
-            .step_by(2)
-            .map(|i| u8::from_str_radix(&trimmed[i..i + 2], 16))
-            .collect();
-        if let Ok(bytes) = bytes
-            && let Ok(text) = String::from_utf8(bytes)
-        {
-            return Ok(Some(text));
-        }
-    }
-    Ok(Some(trimmed.to_string()))
+    Ok(Some(recover_legacy_value(account, raw.trim())))
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", test))]
+fn recover_legacy_value(account: &str, value: &str) -> String {
+    if is_hex_encoding(value) {
+        let bytes: Result<Vec<u8>, _> = (0..value.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&value[i..i + 2], 16))
+            .collect();
+        if let Ok(bytes) = bytes {
+            let round_trip = bytes
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>();
+            if round_trip.eq_ignore_ascii_case(value)
+                && let Ok(text) = String::from_utf8(bytes)
+                && is_expected_credential(account, &text)
+            {
+                return text;
+            }
+        }
+    }
+    value.to_string()
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn is_expected_credential(account: &str, value: &str) -> bool {
+    let mut reader = std::io::BufReader::new(value.as_bytes());
+    let Ok(items) = rustls_pemfile::read_all(&mut reader).collect::<Result<Vec<_>, _>>() else {
+        return false;
+    };
+    if items.len() != 1 {
+        return false;
+    }
+
+    match account {
+        ACCOUNT_CA_CERT | ACCOUNT_CLIENT_CERT => {
+            let mut reader = std::io::BufReader::new(value.as_bytes());
+            matches!(
+                rustls_pemfile::certs(&mut reader).collect::<Result<Vec<_>, _>>(),
+                Ok(certs) if certs.len() == 1
+            )
+        }
+        ACCOUNT_CA_KEY | ACCOUNT_CLIENT_KEY => {
+            let mut reader = std::io::BufReader::new(value.as_bytes());
+            matches!(rustls_pemfile::private_key(&mut reader), Ok(Some(_)))
+        }
+        _ => false,
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
 fn is_hex_encoding(s: &str) -> bool {
-    !s.is_empty() && s.len().is_multiple_of(2) && s.len() >= 40 && s.bytes().all(|b| b.is_ascii_hexdigit())
+    !s.is_empty()
+        && s.len().is_multiple_of(2)
+        && s.len() >= 40
+        && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 #[cfg(target_os = "macos")]
 fn delete_legacy(account: &str) -> Result<(), Box<dyn Error>> {
-    std::process::Command::new("security")
-        .args(["delete-generic-password", "-s", KEYRING_SERVICE, "-a", account])
+    let output = std::process::Command::new("security")
+        .args([
+            "delete-generic-password",
+            "-s",
+            KEYRING_SERVICE,
+            "-a",
+            account,
+        ])
         .output()?;
-    Ok(())
+    legacy_delete_result(output.status.success(), &output.stderr)
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn legacy_delete_result(success: bool, stderr: &[u8]) -> Result<(), Box<dyn Error>> {
+    if success {
+        return Ok(());
+    }
+    let detail = String::from_utf8_lossy(stderr);
+    Err(format!("security delete-generic-password failed: {}", detail.trim()).into())
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -123,6 +185,17 @@ impl std::fmt::Display for MigrationStatus {
 pub struct MigrationEntry {
     pub account: &'static str,
     pub status: MigrationStatus,
+    pub warning: Option<String>,
+}
+
+impl MigrationEntry {
+    fn new(account: &'static str, status: MigrationStatus) -> Self {
+        Self {
+            account,
+            status,
+            warning: None,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -155,8 +228,7 @@ pub fn migrate_ca_with_stores(
 ) -> Result<MigrationReport, Box<dyn Error>> {
     let mut entries = Vec::new();
     for account in CREDENTIAL_ACCOUNTS {
-        let status = migrate_account(store, legacy, account, dry_run);
-        entries.push(MigrationEntry { account, status });
+        entries.push(migrate_account(store, legacy, account, dry_run));
     }
     Ok(MigrationReport { entries })
 }
@@ -166,29 +238,36 @@ fn migrate_account(
     legacy: &dyn LegacyStore,
     account: &'static str,
     dry_run: bool,
-) -> MigrationStatus {
+) -> MigrationEntry {
     let current = match store.get(account) {
         Ok(v) => v,
-        Err(e) => return MigrationStatus::Failed(e.to_string()),
+        Err(e) => return MigrationEntry::new(account, MigrationStatus::Failed(e.to_string())),
     };
     let legacy_value = match legacy.read(account) {
         Ok(v) => v,
-        Err(e) => return MigrationStatus::Failed(e.to_string()),
+        Err(e) => return MigrationEntry::new(account, MigrationStatus::Failed(e.to_string())),
     };
     match (current, legacy_value) {
-        (Some(cur), Some(leg)) if cur != leg => MigrationStatus::Conflict,
-        (Some(_), _) => MigrationStatus::AlreadyPresent,
-        (None, None) => MigrationStatus::NotFound,
+        (Some(cur), Some(leg)) if cur != leg => {
+            MigrationEntry::new(account, MigrationStatus::Conflict)
+        }
+        (Some(_), _) => MigrationEntry::new(account, MigrationStatus::AlreadyPresent),
+        (None, None) => MigrationEntry::new(account, MigrationStatus::NotFound),
         (None, Some(value)) => {
             if dry_run {
-                return MigrationStatus::Migrated;
+                return MigrationEntry::new(account, MigrationStatus::Migrated);
             }
-            if let Err(e) = legacy.delete(account) {
-                return MigrationStatus::Failed(format!("legacy delete: {e}"));
+            if let Err(e) = store.set(account, &value) {
+                return MigrationEntry::new(account, MigrationStatus::Failed(e.to_string()));
             }
-            match store.set(account, &value) {
-                Ok(()) => MigrationStatus::Migrated,
-                Err(e) => MigrationStatus::Failed(e.to_string()),
+            let warning = legacy
+                .delete(account)
+                .err()
+                .map(|e| format!("legacy delete failed: {e}; duplicate legacy value remains"));
+            MigrationEntry {
+                account,
+                status: MigrationStatus::Migrated,
+                warning,
             }
         }
     }
@@ -470,6 +549,7 @@ mod tests {
     #[derive(Default, Clone)]
     struct MemoryStore {
         data: Arc<Mutex<HashMap<String, String>>>,
+        fail_set: Arc<Mutex<bool>>,
     }
 
     impl CredentialStore for MemoryStore {
@@ -478,6 +558,9 @@ mod tests {
         }
 
         fn set(&self, account: &str, value: &str) -> Result<(), Box<dyn Error>> {
+            if *self.fail_set.lock().unwrap() {
+                return Err("injected current-store write failure".into());
+            }
             self.data
                 .lock()
                 .unwrap()
@@ -572,9 +655,97 @@ mod tests {
         assert!(fp.contains(':'));
     }
 
+    fn legacy_test_credentials() -> [(&'static str, String); 4] {
+        let (ca_cert, ca_key) = generate_ca().unwrap();
+        let (client_cert, client_key) = generate_leaf(
+            "client",
+            &LeafKind::Client(ClientRole::Operator),
+            &ca_cert,
+            &ca_key,
+        )
+        .unwrap();
+        [
+            (ACCOUNT_CA_CERT, ca_cert),
+            (ACCOUNT_CA_KEY, ca_key),
+            (ACCOUNT_CLIENT_CERT, client_cert),
+            (ACCOUNT_CLIENT_KEY, client_key),
+        ]
+    }
+
+    #[test]
+    fn test_legacy_hex_recovers_valid_pem_for_every_account() {
+        for (account, credential) in legacy_test_credentials() {
+            let encoded = credential
+                .as_bytes()
+                .iter()
+                .map(|byte| format!("{byte:02X}"))
+                .collect::<String>();
+            assert_eq!(recover_legacy_value(account, &encoded), credential);
+        }
+    }
+
+    #[test]
+    fn test_legacy_delete_nonzero_status_is_error() {
+        assert!(legacy_delete_result(true, b"").is_ok());
+        let error = legacy_delete_result(false, b"keychain access denied\n").unwrap_err();
+        assert!(error.to_string().contains("keychain access denied"));
+    }
+
+    #[test]
+    fn test_legacy_hex_shaped_noncredential_plaintext_is_unchanged() {
+        let plaintext = "0123456789abcdef0123456789abcdef";
+        let encoded = plaintext
+            .as_bytes()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+        assert_eq!(recover_legacy_value(ACCOUNT_CA_CERT, &encoded), encoded);
+    }
+
+    #[test]
+    fn test_legacy_malformed_hex_is_unchanged() {
+        let value = "a".repeat(41);
+        assert_eq!(recover_legacy_value(ACCOUNT_CA_CERT, &value), value);
+    }
+
+    #[test]
+    fn test_legacy_non_utf8_hex_is_unchanged() {
+        let value = "ff".repeat(20);
+        assert_eq!(recover_legacy_value(ACCOUNT_CA_CERT, &value), value);
+    }
+
+    #[test]
+    fn test_legacy_hex_non_matching_credential_kind_is_unchanged() {
+        for (account, credential) in legacy_test_credentials() {
+            let wrong_account = match account {
+                ACCOUNT_CA_CERT | ACCOUNT_CLIENT_CERT => ACCOUNT_CA_KEY,
+                _ => ACCOUNT_CA_CERT,
+            };
+            let encoded = credential
+                .as_bytes()
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>();
+            assert_eq!(recover_legacy_value(wrong_account, &encoded), encoded);
+        }
+    }
+
+    #[test]
+    fn test_legacy_hex_multiple_credentials_are_unchanged() {
+        let (cert, _) = generate_ca().unwrap();
+        let encoded = cert
+            .repeat(2)
+            .as_bytes()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+        assert_eq!(recover_legacy_value(ACCOUNT_CA_CERT, &encoded), encoded);
+    }
+
     #[derive(Default, Clone)]
     struct MemoryLegacyStore {
         data: Arc<Mutex<HashMap<String, String>>>,
+        fail_delete: Arc<Mutex<bool>>,
     }
 
     impl LegacyStore for MemoryLegacyStore {
@@ -582,6 +753,9 @@ mod tests {
             Ok(self.data.lock().unwrap().get(account).cloned())
         }
         fn delete(&self, account: &str) -> Result<(), Box<dyn Error>> {
+            if *self.fail_delete.lock().unwrap() {
+                return Err("injected legacy-store delete failure".into());
+            }
             self.data.lock().unwrap().remove(account);
             Ok(())
         }
@@ -613,6 +787,54 @@ mod tests {
                 store.get(account).unwrap(),
                 Some(format!("value-{account}"))
             );
+            assert_eq!(legacy.read(account).unwrap(), None);
+        }
+    }
+
+    #[test]
+    fn test_migrate_write_failure_preserves_legacy_value() {
+        let store = MemoryStore::default();
+        let legacy = MemoryLegacyStore::default();
+        legacy.insert(ACCOUNT_CA_CERT, "legacy-value");
+        *store.fail_set.lock().unwrap() = true;
+
+        let report = migrate_ca_with_stores(&store, &legacy, false).unwrap();
+        let entry = report
+            .entries
+            .iter()
+            .find(|e| e.account == ACCOUNT_CA_CERT)
+            .unwrap();
+
+        assert!(matches!(entry.status, MigrationStatus::Failed(_)));
+        assert_eq!(store.get(ACCOUNT_CA_CERT).unwrap(), None);
+        assert_eq!(
+            legacy.read(ACCOUNT_CA_CERT).unwrap(),
+            Some("legacy-value".to_string())
+        );
+    }
+
+    #[test]
+    fn test_migrate_delete_failure_preserves_duplicates_and_warns() {
+        let store = MemoryStore::default();
+        let legacy = MemoryLegacyStore::default();
+        legacy.insert(ACCOUNT_CA_CERT, "ca-cert-value");
+        legacy.insert(ACCOUNT_CA_KEY, "ca-key-value");
+        *legacy.fail_delete.lock().unwrap() = true;
+
+        let report = migrate_ca_with_stores(&store, &legacy, false).unwrap();
+
+        assert!(report.ca_ready());
+        for account in [ACCOUNT_CA_CERT, ACCOUNT_CA_KEY] {
+            let entry = report
+                .entries
+                .iter()
+                .find(|e| e.account == account)
+                .unwrap();
+            assert_eq!(entry.status, MigrationStatus::Migrated);
+            let warning = entry.warning.as_deref().unwrap();
+            assert!(warning.contains("legacy delete failed"));
+            assert!(warning.contains("duplicate legacy value remains"));
+            assert_eq!(store.get(account).unwrap(), legacy.read(account).unwrap());
         }
     }
 

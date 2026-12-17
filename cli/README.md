@@ -102,7 +102,22 @@ brewmble cert issue --kind client
 brewmble cert issue --kind client --force
 # Issue a read-only (health/status) client certificate to files for another host or tool
 brewmble cert issue --kind client --role read --cn monitor --out-dir ./monitor-certs
+
+# Preview legacy keyring credential migration (macOS only)
+brewmble ca migrate --dry-run
+# Migrate legacy CA and client credentials
+brewmble ca migrate
 ```
+
+Migration stores each replacement before deleting its legacy source. If a replacement write fails, the account reports `failed: ...` and the source remains available; resolve the keychain error and rerun `brewmble ca migrate`. Dry runs leave both stores unchanged, and conflicting current and legacy values are preserved.
+
+If legacy deletion fails after a successful write, the account still reports `migrated`, followed by `warning: legacy delete failed: ...; duplicate legacy value remains`. The current credential is usable and both copies are identical. Verify the current CA with `brewmble ca show`, or verify a client certificate by connecting to a trusted daemon, then remove only the leftover legacy entry. On macOS, the legacy entry for the reported account can be removed explicitly:
+
+```bash
+security delete-generic-password -s brewmble-cli -a <account>
+```
+
+Do not delete the current keyring credential. Rerunning migration after this warning reports `already present` and does not retry legacy deletion.
 
 Client certificates carry a role: `operator` (default; may also upgrade and reboot) or `read` (`/health` and `/status` only). The command prints the certificate's SHA-256 fingerprint; add it to `tls.allowed_clients` on each daemon that should accept it, and reload the daemon.
 

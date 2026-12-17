@@ -174,7 +174,10 @@ fn save_learned_status_pins(
     };
     let mut updated = false;
     for (target, fingerprint) in learned_pins {
-        if let Some(node) = profile.nodes.iter_mut().find(|n| n.address == target.address)
+        if let Some(node) = profile
+            .nodes
+            .iter_mut()
+            .find(|n| n.address == target.address)
             && node.fingerprint.is_none()
         {
             println!("Pinned {} {}", pin::node_name(node), fingerprint);
@@ -643,6 +646,9 @@ fn run_ca(subcommand: CaCommands) -> Result<(), Box<dyn Error>> {
             }
             for entry in &report.entries {
                 println!("{:<18} {}", entry.account, entry.status);
+                if let Some(warning) = &entry.warning {
+                    println!("  warning: {warning}");
+                }
             }
             if !report.ca_ready() {
                 return Err(
@@ -1631,7 +1637,10 @@ mod tests {
             &path,
             "default",
             vec![
-                (&original.profiles["default"].nodes[0], "learned".to_string()),
+                (
+                    &original.profiles["default"].nodes[0],
+                    "learned".to_string(),
+                ),
                 (&original.profiles["default"].nodes[1], "stale".to_string()),
                 (&original.profiles["default"].nodes[2], "stale".to_string()),
             ],

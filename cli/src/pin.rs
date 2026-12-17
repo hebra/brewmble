@@ -199,9 +199,7 @@ fn resolve_url_addresses(
     // IPv6 URLs use brackets; strip them for DNS/IP resolution and SNI.
     let resolution_host = host.trim_start_matches('[').trim_end_matches(']');
     let server_name = ServerName::try_from(resolution_host.to_string())?;
-    let addrs: Vec<std::net::SocketAddr> = (resolution_host, port)
-        .to_socket_addrs()?
-        .collect();
+    let addrs: Vec<std::net::SocketAddr> = (resolution_host, port).to_socket_addrs()?.collect();
     if addrs.is_empty() {
         return Err(format!("could not resolve {}:{}", host, port).into());
     }
@@ -471,7 +469,9 @@ mod tests {
         };
         let ca_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
         let mut ca_params = CertificateParams::new(Vec::<String>::new()).unwrap();
-        ca_params.distinguished_name.push(DnType::CommonName, "test-ca");
+        ca_params
+            .distinguished_name
+            .push(DnType::CommonName, "test-ca");
         ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
         let ca_cert = ca_params.self_signed(&ca_key).unwrap();
 
@@ -487,7 +487,9 @@ mod tests {
 
         let server_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
         let mut server_params = CertificateParams::new(Vec::<String>::new()).unwrap();
-        server_params.distinguished_name.push(DnType::CommonName, "test-server");
+        server_params
+            .distinguished_name
+            .push(DnType::CommonName, "test-server");
         server_params.subject_alt_names = vec![SanType::IpAddress(std::net::IpAddr::V4(
             std::net::Ipv4Addr::LOCALHOST,
         ))];
@@ -496,7 +498,9 @@ mod tests {
 
         let client_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
         let mut client_params = CertificateParams::new(Vec::<String>::new()).unwrap();
-        client_params.distinguished_name.push(DnType::CommonName, "test-client");
+        client_params
+            .distinguished_name
+            .push(DnType::CommonName, "test-client");
         client_params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
         let client_cert = client_params.signed_by(&client_key, &issuer).unwrap();
 
@@ -520,10 +524,13 @@ mod tests {
         let addr = listener.local_addr().unwrap();
 
         let mut cert_reader = std::io::BufReader::new(server_cert_pem.as_bytes());
-        let certs: Vec<CertificateDer<'static>> =
-            rustls_pemfile::certs(&mut cert_reader).collect::<Result<Vec<_>, _>>().unwrap();
+        let certs: Vec<CertificateDer<'static>> = rustls_pemfile::certs(&mut cert_reader)
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
         let mut key_reader = std::io::BufReader::new(server_key_pem.as_bytes());
-        let key = rustls_pemfile::private_key(&mut key_reader).unwrap().unwrap();
+        let key = rustls_pemfile::private_key(&mut key_reader)
+            .unwrap()
+            .unwrap();
 
         let mut roots = RootCertStore::empty();
         let mut ca_reader = std::io::BufReader::new(ca_pem.as_bytes());
@@ -566,10 +573,13 @@ mod tests {
         key_pem: &str,
     ) -> (Vec<CertificateDer<'static>>, PrivateKeyDer<'static>) {
         let mut cert_reader = std::io::BufReader::new(cert_pem.as_bytes());
-        let certs: Vec<CertificateDer<'static>> =
-            rustls_pemfile::certs(&mut cert_reader).collect::<Result<Vec<_>, _>>().unwrap();
+        let certs: Vec<CertificateDer<'static>> = rustls_pemfile::certs(&mut cert_reader)
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
         let mut key_reader = std::io::BufReader::new(key_pem.as_bytes());
-        let key = rustls_pemfile::private_key(&mut key_reader).unwrap().unwrap();
+        let key = rustls_pemfile::private_key(&mut key_reader)
+            .unwrap()
+            .unwrap();
         (certs, key)
     }
 
@@ -717,14 +727,8 @@ mod tests {
 
         let server_name = ServerName::try_from("127.0.0.1".to_string()).unwrap();
         let addrs = vec![
-            std::net::SocketAddr::new(
-                std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST),
-                port,
-            ),
-            std::net::SocketAddr::new(
-                std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
-                port,
-            ),
+            std::net::SocketAddr::new(std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST), port),
+            std::net::SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), port),
         ];
 
         let result = fetch_fingerprint_with_addrs(
