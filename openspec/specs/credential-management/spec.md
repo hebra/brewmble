@@ -1,10 +1,10 @@
-# Spec Delta
+# Credential Management Specification
 
 ## Purpose
 
 Defines how the CLI protects cluster credentials, migrates legacy keyring entries, and transfers profiles and credentials between installations.
 
-## ADDED Requirements
+## Requirements
 
 ### Requirement: Cluster credentials use protected local storage
 The CLI SHALL keep the cluster CA certificate/key and client certificate/key in the OS keyring and use the supported platform keychain API for each platform.
@@ -18,7 +18,7 @@ The CLI SHALL keep the cluster CA certificate/key and client certificate/key in 
 - **THEN** the operation fails with a remediation message instead of attempting an unauthenticated connection
 
 ### Requirement: Legacy migration reports each account outcome
-The CLI SHALL report migrated, already-present, conflict, not-found, or failed outcomes for each legacy credential account, and dry-run SHALL leave both stores unchanged.
+The CLI SHALL report migrated, already-present, conflict, not-found, or failed outcomes for each legacy credential account. Legacy credential detection is implemented only on macOS; on other platforms every account is reported as not found. Dry-run SHALL leave both stores unchanged.
 
 #### Scenario: Conflicting current and legacy values
 - **WHEN** migration finds different current and legacy values for an account
