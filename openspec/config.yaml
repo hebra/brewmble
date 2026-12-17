@@ -1,0 +1,35 @@
+schema: spec-driven
+
+context: |
+  Brewmble is a Rust fleet-management tool for small clusters and home labs.
+  Read PROJECT_BRIEF.md for product goals, ARCHITECTURE.md for component boundaries, AGENTS.md for repository rules and commands, and the component READMEs for current user-facing behavior.
+
+  cli/, daemon/, and rest/ are independent Cargo crates with their own lockfiles and tests. rest/ defines the API and service-discovery contract shared by cli/ and daemon/. web/ is planned, not implemented.
+
+  Supported package-management platforms are Debian-based Linux with APT and macOS with Homebrew. Identify platform-specific outcomes and limitations; never assume that implementation or verification on one platform covers the other.
+
+  CLI arguments and output, REST routes and models, mDNS metadata, YAML configuration, authentication and authorization, and export/import files are compatibility boundaries. Changes to these must address compatibility with existing clients, daemons, and persisted state, including migration and recovery where applicable.
+
+  mTLS, certificate fingerprints and roles, OS-keyring credentials, sudo and package-manager execution, and upgrade/reboot coordination are security boundaries. Preserve least-privilege and fail-closed behavior.
+
+  Use OpenSpec for future change artifacts. plans/roadmap.md provides strategic background; treat other legacy plans as historical unless their recommendations have been revalidated against current code and documentation.
+
+rules:
+  proposal:
+    - Name the affected components and observable outcomes without prescribing source files, functions, or internal types.
+    - When a compatibility or security boundary is affected, state the compatibility, migration, security, and recovery implications.
+  tasks:
+    - Add verification for every affected crate, including contract tests for shared API or discovery changes and regression tests for security or concurrency changes.
+    - For behavior requiring Linux, macOS, APT, Homebrew, mDNS, OS keyrings, sudo, systemd, or reboots, distinguish automated tests from required manual verification.
+    - Include updates to affected user-facing and operational documentation when behavior or configuration changes.
+
+operations:
+  apply:
+    guidance:
+      - Follow AGENTS.md for build and test commands, run checks for every affected crate, and report unrun checks and platform limitations without claiming equivalent coverage.
+      - Do not execute package upgrades, reboots, sudo commands, credential operations, or other destructive or host-changing actions for verification without explicit approval.
+      - Include relevant compatibility and security constraints in every sub-agent brief because sub-agents do not inherit this config.
+  archive:
+    guidance:
+      - Archive only after delta specs match implemented behavior and task evidence reflects checks actually run.
+      - Resolve required documentation and migration work before archiving.
