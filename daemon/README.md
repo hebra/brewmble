@@ -459,7 +459,7 @@ curl --cert client.pem --key client-key.pem --cacert ca.pem \
 
 `GET /status` never runs the package manager. The daemon checks for updates in the background (`apt-get update` + `apt-get -s dist-upgrade`, or `brew update` + `brew outdated`) at startup, every `package_manager.update_interval_mins`, and after each full upgrade; `/status` returns the latest result. The post-upgrade check doesn't reset the interval schedule.
 
-Requests that take longer than 300 seconds get `408 REQUEST_TIMEOUT`, but the timeout doesn't stop the package-manager commands already running. On apt, dry-run requests and the background check share one running update check. A request that arrives while a check is running, including a retry after a 408, waits for that check instead of starting another one.
+Requests that take longer than 300 seconds get `408 REQUEST_TIMEOUT`. The timeout affects the HTTP caller, not the underlying package-manager subprocess: the daemon does not guarantee cancellation of `sudo apt-get` or `brew` children, and a detached check continues so later callers can join its result. Dry-run requests and the background check share one running metadata refresh for both APT and Homebrew; a request that arrives while a check is running, including a retry after a 408, waits for that check instead of starting another one.
 
 ### `POST /packages/full-upgrade`
 
@@ -488,12 +488,12 @@ With `dry_run: true`, the daemon simulates the upgrade and returns the list of p
 }
 ```
 
-Only one upgrade can run at a time; the `is_upgrading` flag in `GET /status` reports whether an upgrade is in progress.
+Only one package operation (dry-run or real upgrade) can run at a time. The `is_upgrading` flag in `GET /status` reports only whether a real upgrade is in progress; a dry-run does not claim it. Both dry-runs and real upgrades are rejected while another package operation is running or a reboot is pending.
 
 **Status codes:**
 
 - `200 OK`: Upgrade triggered (or dry-run completed).
-- `412 PRECONDITION_FAILED`: The package manager is not available, or a full upgrade is already running.
+- `412 PRECONDITION_FAILED`: The package manager is not available, or a package operation (dry-run or real upgrade) is already running.
 - `423 LOCKED`: A reboot is scheduled or in progress; cancel it first with `DELETE /node/reboot`.
 
 ### `POST /node/reboot`
@@ -507,7 +507,7 @@ Reboots the host: on Linux via `sudo -n /usr/bin/systemctl reboot`, falling back
 }
 ```
 
-`delay_secs` is optional (default `0`, at most `3600`). Only one reboot can be scheduled at a time, and full upgrades are refused while it is pending. When the delay ends, the daemon checks again that no upgrade is running before it reboots; if one is, the reboot is skipped.
+`delay_secs` is optional (default `0`, at most `3600`). Only one reboot can be scheduled at a time, and package operations (dry-runs and real upgrades) are refused while it is pending. When the delay ends, the daemon checks again that no package operation is running before it reboots; if one is, the reboot is skipped and the schedule returns to idle.
 
 **Response when allowed:**
 ```json

@@ -4,8 +4,28 @@ use std::collections::HashSet;
 use std::fmt;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 pub const DEFAULT_UPDATE_INTERVAL_MINS: u64 = 360;
+pub const MIN_UPDATE_INTERVAL_MINS: u64 = 1;
+pub const MAX_UPDATE_INTERVAL_MINS: u64 = 525600;
+
+/// Converts `package_manager.update_interval_mins` into a cache TTL duration.
+/// Accepts only the inclusive range 1..=525600 (one year) so the arithmetic
+/// cannot wrap or produce a zero duration.
+pub fn update_interval_duration(mins: u64) -> Result<Duration, String> {
+    if mins < MIN_UPDATE_INTERVAL_MINS {
+        Err(format!(
+            "package_manager.update_interval_mins must be at least {MIN_UPDATE_INTERVAL_MINS}"
+        ))
+    } else if mins > MAX_UPDATE_INTERVAL_MINS {
+        Err(format!(
+            "package_manager.update_interval_mins must be at most {MAX_UPDATE_INTERVAL_MINS}"
+        ))
+    } else {
+        Ok(Duration::from_secs(mins.saturating_mul(60)))
+    }
+}
 
 fn default_update_interval_mins() -> u64 {
     DEFAULT_UPDATE_INTERVAL_MINS
@@ -346,7 +366,7 @@ features:
 
 package_manager:
   # Minutes between background update checks (`apt-get update` / `brew update`).
-  # GET /status returns the latest result. Minimum 1 (default: 360)
+  # GET /status returns the latest result. Must be 1..=525600 (default: 360)
   update_interval_mins: 360
 "#
 }
@@ -409,11 +429,8 @@ pub fn validate_config(config: &DaemonConfig) -> ValidationReport {
         }
     }
 
-    if config.package_manager.update_interval_mins == 0 {
-        report.errors.push(
-            "package_manager.update_interval_mins must be at least 1 (updates are checked in the background on this interval)"
-                .to_string(),
-        );
+    if let Err(err) = update_interval_duration(config.package_manager.update_interval_mins) {
+        report.errors.push(err);
     }
 
     match allowed_client_fingerprints(&config.tls) {
@@ -914,6 +931,34 @@ server:
                 .errors
                 .iter()
                 .any(|e| e.contains("update_interval_mins"))
+        );
+    }
+
+    #[test]
+    fn test_update_interval_duration_rejects_out_of_range() {
+        assert!(update_interval_duration(0).is_err());
+        assert_eq!(
+            update_interval_duration(1).unwrap(),
+            Duration::from_secs(60)
+        );
+        assert_eq!(
+            update_interval_duration(525600).unwrap(),
+            Duration::from_secs(525600 * 60)
+        );
+        assert!(update_interval_duration(525601).is_err());
+        assert!(update_interval_duration(u64::MAX).is_err());
+    }
+
+    #[test]
+    fn test_update_interval_validation_rejects_maximum_plus_one() {
+        let mut config = config_with_allowed_clients(None);
+        config.package_manager.update_interval_mins = 525601;
+        let report = validate_config(&config);
+        assert!(
+            report
+                .errors
+                .iter()
+                .any(|e| e.contains("update_interval_mins must be at most 525600"))
         );
     }
 

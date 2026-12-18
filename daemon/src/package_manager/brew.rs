@@ -1,4 +1,4 @@
-use super::{CommandRunner, PackageManager, RealCommandRunner};
+use super::{CommandRunner, DetachedCheck, PackageManager, RealCommandRunner};
 use async_trait::async_trait;
 use std::io;
 use std::process::Output;
@@ -11,25 +11,44 @@ pub struct Brew {
     pub runner: Arc<dyn CommandRunner>,
     pub auto_clean: bool,
     pub auto_remove: bool,
-    pub last_update: Mutex<Option<Instant>>,
+    pub last_update: Arc<Mutex<Option<Instant>>>,
     pub cache_ttl: Duration,
+    in_flight: DetachedCheck<Vec<String>>,
 }
 
 impl Brew {
-    pub fn new(auto_clean: bool, auto_remove: bool, update_interval_mins: u64) -> Self {
+    pub fn new(auto_clean: bool, auto_remove: bool, cache_ttl: Duration) -> Self {
         Self {
             runner: Arc::new(RealCommandRunner),
             auto_clean,
             auto_remove,
-            last_update: Mutex::new(None),
-            cache_ttl: Duration::from_secs(update_interval_mins * 60),
+            last_update: Arc::new(Mutex::new(None)),
+            cache_ttl,
+            in_flight: DetachedCheck::new(),
+        }
+    }
+
+    #[cfg(test)]
+    fn with_runner(
+        runner: Arc<dyn CommandRunner>,
+        auto_clean: bool,
+        auto_remove: bool,
+        cache_ttl: Duration,
+    ) -> Self {
+        Self {
+            runner,
+            auto_clean,
+            auto_remove,
+            last_update: Arc::new(Mutex::new(None)),
+            cache_ttl,
+            in_flight: DetachedCheck::new(),
         }
     }
 }
 
 impl Default for Brew {
     fn default() -> Self {
-        Self::new(false, false, 360)
+        Self::new(false, false, Duration::from_secs(360 * 60))
     }
 }
 
@@ -67,6 +86,82 @@ impl Brew {
     }
 }
 
+async fn check_updates(
+    runner: Arc<dyn CommandRunner>,
+    last_update: Arc<Mutex<Option<Instant>>>,
+    cache_ttl: Duration,
+) -> Result<Vec<String>, Box<dyn std::error::Error + Send + Sync>> {
+    let should_update = {
+        let last_update = last_update.lock().unwrap_or_else(|p| p.into_inner());
+        match *last_update {
+            Some(last) if cache_ttl.as_secs() > 0 => last.elapsed() >= cache_ttl,
+            _ => true,
+        }
+    };
+
+    if should_update {
+        info!("updating brew formulae...");
+        let output = run_brew_blocking(runner.clone(), &["update"]).await?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let err_msg = format!(
+                "brew update failed with status: {}. stderr: {}",
+                output.status, stderr
+            );
+            error!("{}", err_msg);
+            return Err(err_msg.into());
+        }
+        let mut last_update = last_update.lock().unwrap_or_else(|p| p.into_inner());
+        *last_update = Some(Instant::now());
+    } else {
+        info!(
+            "brew cache is still valid (TTL: {} mins), skipping update",
+            cache_ttl.as_secs() / 60
+        );
+    }
+
+    info!("determining available updates...");
+    let output = run_brew_blocking(runner, &["outdated", "--quiet"]).await?;
+
+    if !output.status.success() {
+        let err_msg = format!(
+            "brew outdated failed with status: {}. stderr: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
+        error!("{}", err_msg);
+        return Err(err_msg.into());
+    }
+
+    let updates: Vec<String> = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .map(|s| s.to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    info!("found {} available updates", updates.len());
+    Ok(updates)
+}
+
+async fn run_brew_blocking(
+    runner: Arc<dyn CommandRunner>,
+    args: &'static [&'static str],
+) -> io::Result<Output> {
+    tokio::task::spawn_blocking(move || {
+        let paths = ["brew", "/opt/homebrew/bin/brew", "/usr/local/bin/brew"];
+        let mut last_err = None;
+        for path in paths {
+            match runner.run(path, args) {
+                Ok(output) => return Ok(output),
+                Err(e) => last_err = Some(e),
+            }
+        }
+        Err(last_err.unwrap_or_else(|| io::Error::new(io::ErrorKind::NotFound, "brew not found")))
+    })
+    .await
+    .map_err(|e| io::Error::new(io::ErrorKind::Other, e))?
+}
+
 #[async_trait]
 impl PackageManager for Brew {
     fn name(&self) -> &str {
@@ -90,57 +185,13 @@ impl PackageManager for Brew {
     }
 
     async fn get_updates(&self) -> Result<Vec<String>, Box<dyn std::error::Error + Send + Sync>> {
-        let should_update = {
-            let last_update = self.last_update.lock().unwrap_or_else(|p| p.into_inner());
-            match *last_update {
-                Some(last) if self.cache_ttl.as_secs() > 0 => last.elapsed() >= self.cache_ttl,
-                _ => true,
-            }
-        };
-
-        if should_update {
-            info!("updating brew formulae...");
-            let output = self.run_brew_async(&["update"]).await?;
-            if !output.status.success() {
-                let stderr = String::from_utf8_lossy(&output.stderr);
-                let err_msg = format!(
-                    "brew update failed with status: {}. stderr: {}",
-                    output.status, stderr
-                );
-                error!("{}", err_msg);
-                return Err(err_msg.into());
-            }
-            // Update the last update time
-            let mut last_update = self.last_update.lock().unwrap_or_else(|p| p.into_inner());
-            *last_update = Some(Instant::now());
-        } else {
-            info!(
-                "brew cache is still valid (TTL: {} mins), skipping update",
-                self.cache_ttl.as_secs() / 60
-            );
-        }
-
-        info!("determining available updates...");
-        let output = self.run_brew_async(&["outdated", "--quiet"]).await?;
-
-        if !output.status.success() {
-            let err_msg = format!(
-                "brew outdated failed with status: {}. stderr: {}",
-                output.status,
-                String::from_utf8_lossy(&output.stderr)
-            );
-            error!("{}", err_msg);
-            return Err(err_msg.into());
-        }
-
-        let updates: Vec<String> = String::from_utf8_lossy(&output.stdout)
-            .lines()
-            .map(|s| s.to_string())
-            .filter(|s| !s.is_empty())
-            .collect();
-
-        info!("found {} available updates", updates.len());
-        Ok(updates)
+        info!("joining brew update check");
+        let runner = self.runner.clone();
+        let last_update = self.last_update.clone();
+        let cache_ttl = self.cache_ttl;
+        self.in_flight
+            .run(move || check_updates(runner, last_update, cache_ttl))
+            .await
     }
 
     async fn dry_run_upgrade(
@@ -283,8 +334,9 @@ mod tests {
             runner: Arc::new(runner),
             auto_clean: false,
             auto_remove: false,
-            last_update: Mutex::new(None),
+            last_update: Arc::new(Mutex::new(None)),
             cache_ttl: Duration::from_secs(360 * 60),
+            in_flight: DetachedCheck::new(),
         };
         assert_eq!(brew.version(), "Homebrew 3.3.16");
     }
@@ -300,8 +352,9 @@ mod tests {
             runner: Arc::new(runner),
             auto_clean: false,
             auto_remove: false,
-            last_update: Mutex::new(None),
+            last_update: Arc::new(Mutex::new(None)),
             cache_ttl: Duration::from_secs(360 * 60),
+            in_flight: DetachedCheck::new(),
         };
         let updates = brew.get_updates().await.unwrap();
         assert_eq!(updates, vec!["pkg1", "pkg2"]);
@@ -318,8 +371,9 @@ mod tests {
             runner: Arc::new(runner),
             auto_clean: false,
             auto_remove: false,
-            last_update: Mutex::new(None),
+            last_update: Arc::new(Mutex::new(None)),
             cache_ttl: Duration::from_secs(360 * 60),
+            in_flight: DetachedCheck::new(),
         };
         let result = brew.get_updates().await;
         assert!(result.is_err());
@@ -337,8 +391,9 @@ mod tests {
             runner: Arc::new(runner),
             auto_clean: false,
             auto_remove: false,
-            last_update: Mutex::new(None),
+            last_update: Arc::new(Mutex::new(None)),
             cache_ttl: Duration::from_secs(360 * 60),
+            in_flight: DetachedCheck::new(),
         };
         let updates = brew.dry_run_upgrade().await.unwrap();
         assert_eq!(updates, vec!["pkg1", "pkg2"]);
@@ -355,8 +410,9 @@ mod tests {
             runner: Arc::new(runner),
             auto_clean: false,
             auto_remove: false,
-            last_update: Mutex::new(None),
+            last_update: Arc::new(Mutex::new(None)),
             cache_ttl: Duration::from_secs(360 * 60),
+            in_flight: DetachedCheck::new(),
         };
         assert!(brew.full_upgrade().await.is_ok());
     }
@@ -388,8 +444,9 @@ mod tests {
             runner: Arc::new(runner),
             auto_clean: false,
             auto_remove: false,
-            last_update: Mutex::new(None),
+            last_update: Arc::new(Mutex::new(None)),
             cache_ttl: Duration::from_secs(60), // 1 minute
+            in_flight: DetachedCheck::new(),
         };
 
         // First call - should run update
@@ -419,8 +476,9 @@ mod tests {
             runner: Arc::new(runner2),
             auto_clean: false,
             auto_remove: false,
-            last_update: Mutex::new(None),
+            last_update: Arc::new(Mutex::new(None)),
             cache_ttl: Duration::from_secs(0),
+            in_flight: DetachedCheck::new(),
         };
         let _ = brew2.get_updates().await.unwrap();
         {
@@ -456,8 +514,9 @@ mod tests {
             runner: Arc::new(runner),
             auto_clean: true,
             auto_remove: true,
-            last_update: Mutex::new(None),
+            last_update: Arc::new(Mutex::new(None)),
             cache_ttl: Duration::from_secs(360 * 60),
+            in_flight: DetachedCheck::new(),
         };
 
         assert!(brew.full_upgrade().await.is_ok());
@@ -495,8 +554,9 @@ mod tests {
             runner: Arc::new(runner),
             auto_clean: false,
             auto_remove: false,
-            last_update: Mutex::new(None),
+            last_update: Arc::new(Mutex::new(None)),
             cache_ttl: Duration::from_secs(360 * 60),
+            in_flight: DetachedCheck::new(),
         };
 
         assert!(brew.full_upgrade().await.is_ok());
@@ -505,6 +565,147 @@ mod tests {
         assert!(c.iter().any(|s| s.contains("brew upgrade")));
         assert!(!c.iter().any(|s| s.contains("brew cleanup")));
         assert!(!c.iter().any(|s| s.contains("brew autoremove")));
+    }
+
+    /// Records calls and blocks every command until the gate opens.
+    struct GatedRunner {
+        calls: Arc<Mutex<Vec<String>>>,
+        gate: Arc<(Mutex<bool>, std::sync::Condvar)>,
+        update_succeeds: bool,
+    }
+
+    impl GatedRunner {
+        fn new(update_succeeds: bool) -> Self {
+            Self {
+                calls: Arc::new(Mutex::new(Vec::new())),
+                gate: Arc::new((Mutex::new(false), std::sync::Condvar::new())),
+                update_succeeds,
+            }
+        }
+
+        fn open(gate: &(Mutex<bool>, std::sync::Condvar)) {
+            *gate.0.lock().unwrap() = true;
+            gate.1.notify_all();
+        }
+    }
+
+    impl CommandRunner for GatedRunner {
+        fn run(&self, program: &str, args: &[&str]) -> io::Result<Output> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(format!("{} {}", program, args.join(" ")));
+            let (open, cvar) = &*self.gate;
+            let _open = cvar
+                .wait_while(open.lock().unwrap(), |open| !*open)
+                .unwrap();
+            let ok = self.update_succeeds || !args.contains(&"update");
+            Ok(Output {
+                status: ExitStatus::from_raw(if ok { 0 } else { 1 << 8 }),
+                stdout: b"pkg1\n".to_vec(),
+                stderr: b"".to_vec(),
+            })
+        }
+    }
+
+    async fn wait_for_calls(calls: &Mutex<Vec<String>>, n: usize) {
+        while calls.lock().unwrap().len() < n {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_brew_concurrent_get_updates_share_one_check() {
+        let runner = GatedRunner::new(true);
+        let calls = runner.calls.clone();
+        let gate = runner.gate.clone();
+        let brew = Brew::with_runner(Arc::new(runner), false, false, Duration::from_secs(60));
+
+        let (status, dry_run, ()) =
+            tokio::join!(brew.get_updates(), brew.dry_run_upgrade(), async {
+                wait_for_calls(&calls, 1).await;
+                GatedRunner::open(&gate);
+            });
+
+        assert_eq!(status.unwrap(), vec!["pkg1"]);
+        assert_eq!(dry_run.unwrap(), vec!["pkg1"]);
+        assert_eq!(
+            *calls.lock().unwrap(),
+            vec!["brew update", "brew outdated --quiet"]
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_brew_timed_out_check_keeps_running_and_is_joined() {
+        let runner = GatedRunner::new(true);
+        let calls = runner.calls.clone();
+        let gate = runner.gate.clone();
+        let brew = Brew::with_runner(Arc::new(runner), false, false, Duration::from_secs(60));
+
+        // Simulates the HTTP TimeoutLayer dropping the request future.
+        let timed_out = tokio::time::timeout(Duration::from_millis(50), brew.get_updates()).await;
+        assert!(timed_out.is_err());
+
+        let (retry, ()) = tokio::join!(brew.get_updates(), async {
+            wait_for_calls(&calls, 1).await;
+            GatedRunner::open(&gate);
+        });
+
+        assert_eq!(retry.unwrap(), vec!["pkg1"]);
+        assert_eq!(
+            *calls.lock().unwrap(),
+            vec!["brew update", "brew outdated --quiet"]
+        );
+        assert!(brew.last_update.lock().unwrap().is_some());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_brew_abandoned_check_still_records_successful_update() {
+        let runner = GatedRunner::new(true);
+        let calls = runner.calls.clone();
+        let gate = runner.gate.clone();
+        let brew = Brew::with_runner(Arc::new(runner), false, false, Duration::from_secs(60));
+
+        let timed_out = tokio::time::timeout(Duration::from_millis(50), brew.get_updates()).await;
+        assert!(timed_out.is_err());
+        GatedRunner::open(&gate);
+        wait_for_calls(&calls, 2).await;
+        while brew.last_update.lock().unwrap().is_none() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        // The next request starts a fresh check but reuses the cached update.
+        calls.lock().unwrap().clear();
+        assert_eq!(brew.get_updates().await.unwrap(), vec!["pkg1"]);
+        assert_eq!(*calls.lock().unwrap(), vec!["brew outdated --quiet"]);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_brew_failed_update_shares_error_and_leaves_cache_stale() {
+        let runner = GatedRunner::new(false);
+        let calls = runner.calls.clone();
+        let gate = runner.gate.clone();
+        let brew = Brew::with_runner(Arc::new(runner), false, false, Duration::from_secs(60));
+
+        let (first, second, ()) = tokio::join!(brew.get_updates(), brew.get_updates(), async {
+            wait_for_calls(&calls, 1).await;
+            GatedRunner::open(&gate);
+        });
+
+        for result in [first, second] {
+            assert!(
+                result
+                    .unwrap_err()
+                    .to_string()
+                    .contains("brew update failed")
+            );
+        }
+        assert_eq!(*calls.lock().unwrap(), vec!["brew update"]);
+        assert!(brew.last_update.lock().unwrap().is_none());
+
+        // A failed check isn't reused; the next request retries the update.
+        assert!(brew.get_updates().await.is_err());
+        assert_eq!(*calls.lock().unwrap(), vec!["brew update", "brew update"]);
     }
 
     #[tokio::test]
@@ -542,8 +743,9 @@ mod tests {
             runner: Arc::new(runner),
             auto_clean: true,
             auto_remove: false,
-            last_update: Mutex::new(None),
+            last_update: Arc::new(Mutex::new(None)),
             cache_ttl: Duration::from_secs(360 * 60),
+            in_flight: DetachedCheck::new(),
         };
 
         assert!(brew.full_upgrade().await.is_ok());

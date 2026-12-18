@@ -33,6 +33,10 @@ The HTTP timeout SHALL return a timeout response without guaranteeing cancellati
 - **WHEN** an APT update-check caller is dropped by the HTTP timeout
 - **THEN** the detached check continues and a concurrent or later APT caller joins the same in-flight result
 
+#### Scenario: Timed-out Homebrew operation is running
+- **WHEN** an HTTP request waiting on Homebrew exceeds the request timeout
+- **THEN** the request returns a timeout while command completion is not guaranteed to stop
+
 #### Scenario: Homebrew callers overlap or time out
 - **WHEN** Homebrew update-check callers overlap or their requests are dropped by the HTTP timeout
 - **THEN** they share one detached in-flight result and no duplicate Homebrew metadata refresh starts

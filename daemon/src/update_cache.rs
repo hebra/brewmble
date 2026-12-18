@@ -83,11 +83,6 @@ impl UpdateCache {
     }
 }
 
-/// Refresh interval for `package_manager.update_interval_mins`.
-pub fn refresh_interval(update_interval_mins: u64) -> Duration {
-    Duration::from_secs(update_interval_mins.max(1).saturating_mul(60))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -242,12 +237,5 @@ mod tests {
         tokio::spawn(cache.clone().run_refresh_loop(pm, Duration::from_secs(60)));
         settle().await;
         assert_eq!(cache.status(), UpdateStatus::Failed("apt exploded".into()));
-    }
-
-    #[test]
-    fn test_refresh_interval() {
-        assert_eq!(refresh_interval(360), Duration::from_secs(360 * 60));
-        assert_eq!(refresh_interval(0), Duration::from_secs(60));
-        assert_eq!(refresh_interval(u64::MAX), Duration::from_secs(u64::MAX));
     }
 }

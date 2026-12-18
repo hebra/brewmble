@@ -33,7 +33,7 @@ APT operations SHALL use the documented sudo commands and exact full-upgrade arg
 - **THEN** the operation reports an error and does not record a successful metadata refresh
 
 ### Requirement: Timed-out requests do not cancel package activity
-The HTTP timeout SHALL return a timeout response without guaranteeing cancellation of the underlying package-manager subprocess.
+The HTTP timeout SHALL return a timeout response without guaranteeing cancellation of the underlying package-manager subprocess. Update checks SHALL run independently of request callers so one abandoned request cannot cancel shared work.
 
 #### Scenario: APT caller times out during refresh
 - **WHEN** an APT update-check caller is dropped by the HTTP timeout
@@ -43,9 +43,39 @@ The HTTP timeout SHALL return a timeout response without guaranteeing cancellati
 - **WHEN** an HTTP request waiting on Homebrew exceeds the request timeout
 - **THEN** the request returns a timeout while command completion is not guaranteed to stop
 
+#### Scenario: Homebrew callers overlap or time out
+- **WHEN** Homebrew update-check callers overlap or their requests are dropped by the HTTP timeout
+- **THEN** they share one detached in-flight result and no duplicate Homebrew metadata refresh starts
+
+#### Scenario: A completed check is outlived by its callers
+- **WHEN** every caller disappears before a background or requested update check completes
+- **THEN** the check records its genuine success or failure for later consumers without treating client cancellation as command failure
+
 ### Requirement: Unsupported package operations fail explicitly
 The daemon SHALL return HTTP 412 for status or package upgrades when no supported package manager is available on the host.
 
 #### Scenario: Node has no usable package manager
 - **WHEN** a client requests status or a full upgrade on a node without a supported package manager
 - **THEN** the daemon returns HTTP 412 and does not claim that an operation started
+
+### Requirement: Update intervals have a validated safe range
+The daemon SHALL accept `package_manager.update_interval_mins` only from 1 through 525600 minutes (one year) and use the same interval conversion for APT, Homebrew, and background scheduling.
+
+#### Scenario: Interval exceeds the supported maximum
+- **WHEN** configuration loading or validation encounters an interval of zero or greater than 525600
+- **THEN** it reports a configuration error before package operations begin and does not panic or wrap the interval arithmetic
+
+#### Scenario: Existing ordinary interval remains configured
+- **WHEN** configuration specifies an interval within the supported range
+- **THEN** all package backends and the background scheduler apply the same minutes-to-seconds conversion
+
+### Requirement: APT simulation reports upgrades only
+The daemon SHALL include only simulated APT entries that replace an installed package version in the available-update list, excluding new installations, removals, and other simulation lines.
+
+#### Scenario: Simulation mixes upgrades and new installations
+- **WHEN** APT output contains an upgrade entry with an old-version bracket and a new-install entry without one
+- **THEN** the daemon reports only the package with the old-version bracket
+
+#### Scenario: Simulation contains removals or unrelated output
+- **WHEN** APT output contains removal entries or non-install simulation lines
+- **THEN** the daemon excludes them from both update names and update counts

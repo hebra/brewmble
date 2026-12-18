@@ -221,6 +221,8 @@ struct AppState {
     pm_version: String,
     upgrade_handle: Arc<std::sync::Mutex<Option<JoinHandle<()>>>>,
     reboot: Arc<std::sync::Mutex<RebootState>>,
+    /// Serializes dry-runs, real upgrades, and scheduled reboot execution.
+    operation_guard: Arc<tokio::sync::Mutex<()>>,
     updates: UpdateCache,
     reboot_commands: &'static [RebootCommand],
 }
@@ -239,17 +241,36 @@ enum RebootState {
     Rebooting,
 }
 
-struct UpgradingGuard(Arc<AtomicBool>);
+/// Guards a package operation (dry-run, real upgrade, or reboot). Holding the
+/// guard prevents conflicting operations from starting. Real upgrades also set
+/// `is_upgrading` while the guard is held so `GET /status` reports it.
+struct OperationGuard {
+    _guard: tokio::sync::OwnedMutexGuard<()>,
+    is_upgrading: Option<Arc<AtomicBool>>,
+}
 
-impl UpgradingGuard {
-    fn new(flag: Arc<AtomicBool>) -> Self {
-        Self(flag)
+impl OperationGuard {
+    fn for_dry_run(guard: tokio::sync::OwnedMutexGuard<()>) -> Self {
+        Self {
+            _guard: guard,
+            is_upgrading: None,
+        }
+    }
+
+    fn for_upgrade(guard: tokio::sync::OwnedMutexGuard<()>, flag: Arc<AtomicBool>) -> Self {
+        flag.store(true, Ordering::SeqCst);
+        Self {
+            _guard: guard,
+            is_upgrading: Some(flag),
+        }
     }
 }
 
-impl Drop for UpgradingGuard {
+impl Drop for OperationGuard {
     fn drop(&mut self) {
-        self.0.store(false, Ordering::SeqCst);
+        if let Some(flag) = &self.is_upgrading {
+            flag.store(false, Ordering::SeqCst);
+        }
     }
 }
 
@@ -342,10 +363,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         None
     };
 
+    let cache_ttl =
+        config::update_interval_duration(daemon_config.package_manager.update_interval_mins)
+            .expect("update_interval_mins was validated");
     let pm = get_package_manager(
         daemon_config.features.auto_clean,
         daemon_config.features.auto_remove,
-        daemon_config.package_manager.update_interval_mins,
+        cache_ttl,
     );
     let pm_name = pm.name().to_string();
     let pm_available = pm.is_available();
@@ -361,10 +385,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let package_manager: Arc<Box<dyn PackageManager>> = Arc::new(pm);
     let updates = UpdateCache::default();
     if pm_available {
-        tokio::spawn(updates.clone().run_refresh_loop(
-            package_manager.clone(),
-            update_cache::refresh_interval(daemon_config.package_manager.update_interval_mins),
-        ));
+        tokio::spawn(
+            updates
+                .clone()
+                .run_refresh_loop(package_manager.clone(), cache_ttl),
+        );
     }
 
     let state = AppState {
@@ -377,6 +402,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         pm_version,
         upgrade_handle: Arc::new(std::sync::Mutex::new(None)),
         reboot: Arc::new(std::sync::Mutex::new(RebootState::Idle)),
+        operation_guard: Arc::new(tokio::sync::Mutex::new(())),
         updates,
         reboot_commands: reboot_commands(),
     };
@@ -541,32 +567,9 @@ async fn full_upgrade_handler(
         );
     }
 
-    if payload.dry_run {
-        match state.package_manager.dry_run_upgrade().await {
-            Ok(updates) => {
-                return (
-                    StatusCode::OK,
-                    Json(UpgradeResponse {
-                        message: "dry-run completed".to_string(),
-                        updates: Some(updates),
-                    }),
-                );
-            }
-            Err(err) => {
-                return (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(UpgradeResponse {
-                        message: format!("dry-run failed: {}", err),
-                        updates: None,
-                    }),
-                );
-            }
-        }
-    }
-
     {
-        // Hold the reboot state while claiming the upgrade lock, so a pending reboot
-        // always wins against an upgrade that arrives as its delay expires.
+        // Hold the reboot state while claiming the operation guard, so a pending
+        // reboot always wins against an upgrade that arrives as its delay expires.
         let reboot = lock_reboot(&state.reboot);
         if *reboot != RebootState::Idle {
             return (
@@ -577,43 +580,63 @@ async fn full_upgrade_handler(
                 }),
             );
         }
-        if state
-            .is_upgrading
-            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-            .is_err()
-        {
+    }
+
+    let guard = match state.operation_guard.clone().try_lock_owned() {
+        Ok(guard) => guard,
+        Err(_) => {
             return (
                 StatusCode::PRECONDITION_FAILED,
                 Json(UpgradeResponse {
-                    message: "a full upgrade is currently running".to_string(),
+                    message: "a package operation is currently running".to_string(),
                     updates: None,
                 }),
             );
         }
-    }
+    };
 
-    let handle = tokio::spawn(async move {
-        let _guard = UpgradingGuard::new(state.is_upgrading.clone());
-        info!("starting full upgrade");
-        let result = state.package_manager.full_upgrade().await;
-
-        if let Err(e) = result {
-            error!("failed to execute full upgrade: {e}");
+    if payload.dry_run {
+        let _guard = OperationGuard::for_dry_run(guard);
+        match state.package_manager.dry_run_upgrade().await {
+            Ok(updates) => (
+                StatusCode::OK,
+                Json(UpgradeResponse {
+                    message: "dry-run completed".to_string(),
+                    updates: Some(updates),
+                }),
+            ),
+            Err(err) => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(UpgradeResponse {
+                    message: format!("dry-run failed: {}", err),
+                    updates: None,
+                }),
+            ),
         }
-        state.updates.request_refresh();
-    });
+    } else {
+        let handle = tokio::spawn(async move {
+            let _guard = OperationGuard::for_upgrade(guard, state.is_upgrading.clone());
+            info!("starting full upgrade");
+            let result = state.package_manager.full_upgrade().await;
 
-    if let Ok(mut guard) = state.upgrade_handle.lock() {
-        *guard = Some(handle);
+            if let Err(e) = result {
+                error!("failed to execute full upgrade: {e}");
+            }
+            state.updates.request_refresh();
+        });
+
+        if let Ok(mut handle_guard) = state.upgrade_handle.lock() {
+            *handle_guard = Some(handle);
+        }
+
+        (
+            StatusCode::OK,
+            Json(UpgradeResponse {
+                message: "full upgrade triggered".to_string(),
+                updates: None,
+            }),
+        )
     }
-
-    (
-        StatusCode::OK,
-        Json(UpgradeResponse {
-            message: "full upgrade triggered".to_string(),
-            updates: None,
-        }),
-    )
 }
 
 #[async_trait::async_trait]
@@ -638,31 +661,37 @@ fn lock_reboot(reboot: &std::sync::Mutex<RebootState>) -> std::sync::MutexGuard<
 }
 
 /// Waits out the delay, then reboots only if this reboot is still the scheduled
-/// one and no upgrade is running.
+/// one and no package operation is running.
 async fn run_scheduled_reboot<R: RebootRunner + Send + Sync>(
     id: u64,
     delay_secs: u64,
     reboot: Arc<std::sync::Mutex<RebootState>>,
-    is_upgrading: Arc<AtomicBool>,
+    operation_guard: Arc<tokio::sync::Mutex<()>>,
     runner: &R,
     commands: &[RebootCommand],
 ) {
     if delay_secs > 0 {
         tokio::time::sleep(std::time::Duration::from_secs(delay_secs)).await;
     }
-    {
+    let guard = {
         let mut current = lock_reboot(&reboot);
         if *current != RebootState::Pending(id) {
             info!("scheduled reboot was cancelled");
             return;
         }
-        if is_upgrading.load(Ordering::SeqCst) {
-            warn!("skipping scheduled reboot: a full upgrade is running");
-            *current = RebootState::Idle;
-            return;
+        match operation_guard.try_lock_owned() {
+            Ok(guard) => {
+                *current = RebootState::Rebooting;
+                guard
+            }
+            Err(_) => {
+                warn!("skipping scheduled reboot: a package operation is running");
+                *current = RebootState::Idle;
+                return;
+            }
         }
-        *current = RebootState::Rebooting;
-    }
+    };
+    let _guard = guard;
     if !execute_reboot(runner, commands).await {
         *lock_reboot(&reboot) = RebootState::Idle;
     }
@@ -766,7 +795,7 @@ async fn reboot_handler(
     };
 
     let reboot = state.reboot.clone();
-    let is_upgrading = state.is_upgrading.clone();
+    let operation_guard = state.operation_guard.clone();
     let commands = state.reboot_commands;
     tokio::spawn(async move {
         info!("scheduling system reboot in {delay}s");
@@ -774,7 +803,7 @@ async fn reboot_handler(
             id,
             delay,
             reboot,
-            is_upgrading,
+            operation_guard,
             &TokioRebootRunner,
             commands,
         )
@@ -1084,6 +1113,7 @@ mod tests {
             pm_version: "1.0.0".to_string(),
             upgrade_handle: Arc::new(std::sync::Mutex::new(None)),
             reboot: Arc::new(std::sync::Mutex::new(RebootState::Idle)),
+            operation_guard: Arc::new(tokio::sync::Mutex::new(())),
             updates: UpdateCache::default(),
             reboot_commands: reboot_commands(),
         };
@@ -1126,6 +1156,7 @@ mod tests {
             pm_version: "1.0.0".to_string(),
             upgrade_handle: Arc::new(std::sync::Mutex::new(None)),
             reboot: Arc::new(std::sync::Mutex::new(RebootState::Idle)),
+            operation_guard: Arc::new(tokio::sync::Mutex::new(())),
             updates: UpdateCache::default(),
             reboot_commands: reboot_commands(),
         };
@@ -1164,6 +1195,7 @@ mod tests {
             pm_version: "1.0.0".to_string(),
             upgrade_handle: Arc::new(std::sync::Mutex::new(None)),
             reboot: Arc::new(std::sync::Mutex::new(RebootState::Idle)),
+            operation_guard: Arc::new(tokio::sync::Mutex::new(())),
             updates: UpdateCache::default(),
             reboot_commands: reboot_commands(),
         };
@@ -1203,6 +1235,7 @@ mod tests {
             pm_version: "1.0.0".to_string(),
             upgrade_handle: Arc::new(std::sync::Mutex::new(None)),
             reboot: Arc::new(std::sync::Mutex::new(RebootState::Idle)),
+            operation_guard: Arc::new(tokio::sync::Mutex::new(())),
             updates: UpdateCache::default(),
             reboot_commands: reboot_commands(),
         };
@@ -1237,11 +1270,16 @@ mod tests {
                 allow_reboot: false,
                 auto_clean: false,
                 auto_remove: false,
-                package_manager: Arc::new(get_package_manager(false, false, 0)),
+                package_manager: Arc::new(get_package_manager(
+                    false,
+                    false,
+                    std::time::Duration::from_secs(0),
+                )),
                 pm_available: true,
                 pm_version: "test".to_string(),
                 upgrade_handle: Arc::new(std::sync::Mutex::new(None)),
                 reboot: Arc::new(std::sync::Mutex::new(RebootState::Idle)),
+                operation_guard: Arc::new(tokio::sync::Mutex::new(())),
                 updates: UpdateCache::default(),
                 reboot_commands: reboot_commands(),
             };
@@ -1351,6 +1389,7 @@ mod tests {
             pm_version: "1.0.0".to_string(),
             upgrade_handle: Arc::new(std::sync::Mutex::new(None)),
             reboot: Arc::new(std::sync::Mutex::new(RebootState::Idle)),
+            operation_guard: Arc::new(tokio::sync::Mutex::new(())),
             updates: UpdateCache::default(),
             reboot_commands: reboot_commands(),
         };
@@ -1385,6 +1424,199 @@ mod tests {
         assert!(!state.is_upgrading.load(Ordering::SeqCst));
     }
 
+    fn upgrade_test_state() -> AppState {
+        AppState {
+            is_upgrading: Arc::new(AtomicBool::new(false)),
+            allow_reboot: true,
+            auto_clean: false,
+            auto_remove: false,
+            package_manager: Arc::new(Box::new(MockPackageManager {
+                name: "mock".to_string(),
+                available: true,
+            })),
+            pm_available: true,
+            pm_version: "1.0.0".to_string(),
+            upgrade_handle: Arc::new(std::sync::Mutex::new(None)),
+            reboot: Arc::new(std::sync::Mutex::new(RebootState::Idle)),
+            operation_guard: Arc::new(tokio::sync::Mutex::new(())),
+            updates: UpdateCache::default(),
+            reboot_commands: reboot_commands(),
+        }
+    }
+
+    fn upgrade_app(state: AppState) -> Router {
+        Router::new()
+            .route(PATH_UPGRADE, post(full_upgrade_handler))
+            .with_state(state)
+    }
+
+    async fn post_upgrade(app: &Router, dry_run: bool) -> StatusCode {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(PATH_UPGRADE)
+                    .header("Content-Type", "application/json")
+                    .body(axum::body::Body::from(
+                        serde_json::to_vec(&UpgradeRequest { dry_run }).unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        response.status()
+    }
+
+    #[tokio::test]
+    async fn test_dry_run_during_real_upgrade_rejected() {
+        let state = upgrade_test_state();
+        let guard = state.operation_guard.clone();
+        let app = upgrade_app(state.clone());
+
+        // Simulate a real upgrade by holding the operation guard.
+        let _hold = guard.lock().await;
+        assert_eq!(
+            post_upgrade(&app, true).await,
+            StatusCode::PRECONDITION_FAILED
+        );
+    }
+
+    #[tokio::test]
+    async fn test_real_upgrade_during_dry_run_rejected() {
+        let state = upgrade_test_state();
+        let guard = state.operation_guard.clone();
+        let app = upgrade_app(state.clone());
+
+        // Simulate a dry-run by holding the operation guard.
+        let _hold = guard.lock().await;
+        assert_eq!(
+            post_upgrade(&app, false).await,
+            StatusCode::PRECONDITION_FAILED
+        );
+    }
+
+    #[tokio::test]
+    async fn test_dry_run_during_pending_reboot_rejected() {
+        let state = upgrade_test_state();
+        *state.reboot.lock().unwrap() = RebootState::Pending(1);
+        let app = upgrade_app(state.clone());
+
+        assert_eq!(post_upgrade(&app, true).await, StatusCode::LOCKED);
+    }
+
+    #[tokio::test]
+    async fn test_dry_run_success_releases_operation_guard() {
+        let state = upgrade_test_state();
+        let app = upgrade_app(state.clone());
+
+        assert_eq!(post_upgrade(&app, true).await, StatusCode::OK);
+        assert!(!state.is_upgrading.load(Ordering::SeqCst));
+        assert!(state.operation_guard.clone().try_lock_owned().is_ok());
+    }
+
+    struct FailingMockPackageManager {
+        fail_dry_run: bool,
+        fail_full_upgrade: bool,
+    }
+
+    #[async_trait::async_trait]
+    impl PackageManager for FailingMockPackageManager {
+        fn name(&self) -> &str {
+            "failing"
+        }
+        fn version(&self) -> String {
+            "1.0.0".to_string()
+        }
+        fn is_available(&self) -> bool {
+            true
+        }
+        async fn get_updates(
+            &self,
+        ) -> Result<Vec<String>, Box<dyn std::error::Error + Send + Sync>> {
+            Ok(vec![])
+        }
+        async fn dry_run_upgrade(
+            &self,
+        ) -> Result<Vec<String>, Box<dyn std::error::Error + Send + Sync>> {
+            if self.fail_dry_run {
+                Err("dry-run failed".into())
+            } else {
+                Ok(vec![])
+            }
+        }
+        async fn full_upgrade(&self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+            if self.fail_full_upgrade {
+                Err("full-upgrade failed".into())
+            } else {
+                Ok(())
+            }
+        }
+        fn auto_clean(&self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+            Ok(())
+        }
+        fn auto_remove(&self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn test_dry_run_failure_releases_operation_guard() {
+        let mut state = upgrade_test_state();
+        state.package_manager = Arc::new(Box::new(FailingMockPackageManager {
+            fail_dry_run: true,
+            fail_full_upgrade: false,
+        }));
+        let app = upgrade_app(state.clone());
+
+        assert_eq!(
+            post_upgrade(&app, true).await,
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
+        assert!(!state.is_upgrading.load(Ordering::SeqCst));
+        assert!(state.operation_guard.clone().try_lock_owned().is_ok());
+    }
+
+    #[tokio::test]
+    async fn test_real_upgrade_success_releases_guard_and_flag() {
+        let state = upgrade_test_state();
+        let app = upgrade_app(state.clone());
+
+        assert_eq!(post_upgrade(&app, false).await, StatusCode::OK);
+        let deadline = tokio::time::Instant::now() + tokio::time::Duration::from_secs(2);
+        while tokio::time::Instant::now() < deadline && state.is_upgrading.load(Ordering::SeqCst) {
+            tokio::time::sleep(tokio::time::Duration::from_millis(10)).await;
+        }
+        while !state.operation_guard.clone().try_lock_owned().is_ok()
+            && tokio::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(tokio::time::Duration::from_millis(10)).await;
+        }
+        assert!(!state.is_upgrading.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn test_real_upgrade_failure_releases_guard_and_flag() {
+        let mut state = upgrade_test_state();
+        state.package_manager = Arc::new(Box::new(FailingMockPackageManager {
+            fail_dry_run: false,
+            fail_full_upgrade: true,
+        }));
+        let app = upgrade_app(state.clone());
+
+        assert_eq!(post_upgrade(&app, false).await, StatusCode::OK);
+        let deadline = tokio::time::Instant::now() + tokio::time::Duration::from_secs(2);
+        while tokio::time::Instant::now() < deadline && state.is_upgrading.load(Ordering::SeqCst) {
+            tokio::time::sleep(tokio::time::Duration::from_millis(10)).await;
+        }
+        while !state.operation_guard.clone().try_lock_owned().is_ok()
+            && tokio::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(tokio::time::Duration::from_millis(10)).await;
+        }
+        assert!(!state.is_upgrading.load(Ordering::SeqCst));
+    }
+
     #[tokio::test]
     async fn test_reboot_handler_allowed() {
         let state = AppState {
@@ -1400,6 +1632,7 @@ mod tests {
             pm_version: "1.0.0".to_string(),
             upgrade_handle: Arc::new(std::sync::Mutex::new(None)),
             reboot: Arc::new(std::sync::Mutex::new(RebootState::Idle)),
+            operation_guard: Arc::new(tokio::sync::Mutex::new(())),
             updates: UpdateCache::default(),
             reboot_commands: reboot_commands(),
         };
@@ -1439,6 +1672,7 @@ mod tests {
             pm_version: "1.0.0".to_string(),
             upgrade_handle: Arc::new(std::sync::Mutex::new(None)),
             reboot: Arc::new(std::sync::Mutex::new(RebootState::Idle)),
+            operation_guard: Arc::new(tokio::sync::Mutex::new(())),
             updates: UpdateCache::default(),
             reboot_commands: reboot_commands(),
         };
@@ -1478,6 +1712,7 @@ mod tests {
             pm_version: "1.0.0".to_string(),
             upgrade_handle: Arc::new(std::sync::Mutex::new(None)),
             reboot: Arc::new(std::sync::Mutex::new(RebootState::Idle)),
+            operation_guard: Arc::new(tokio::sync::Mutex::new(())),
             updates: UpdateCache::default(),
             reboot_commands: reboot_commands(),
         };
@@ -1617,19 +1852,17 @@ mod tests {
     async fn test_scheduled_reboot_runs_when_still_pending() {
         let runner = MockRebootRunner::new(vec![Ok(exit_success())]);
         let reboot = reboot_state(RebootState::Pending(7));
-        let upgrading = Arc::new(AtomicBool::new(false));
         run_scheduled_reboot(
             7,
             0,
             reboot.clone(),
-            upgrading.clone(),
+            Arc::new(tokio::sync::Mutex::new(())),
             &runner,
             LINUX_REBOOT_COMMANDS,
         )
         .await;
         assert_eq!(runner.calls().len(), 1);
         assert_eq!(*reboot.lock().unwrap(), RebootState::Rebooting);
-        assert!(!upgrading.load(Ordering::SeqCst));
     }
 
     #[tokio::test]
@@ -1640,7 +1873,7 @@ mod tests {
             7,
             0,
             reboot.clone(),
-            Arc::new(AtomicBool::new(false)),
+            Arc::new(tokio::sync::Mutex::new(())),
             &runner,
             LINUX_REBOOT_COMMANDS,
         )
@@ -1657,7 +1890,7 @@ mod tests {
             7,
             0,
             reboot.clone(),
-            Arc::new(AtomicBool::new(false)),
+            Arc::new(tokio::sync::Mutex::new(())),
             &runner,
             LINUX_REBOOT_COMMANDS,
         )
@@ -1667,15 +1900,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_scheduled_reboot_rechecks_upgrade_lock_after_delay() {
+    async fn test_scheduled_reboot_skipped_when_operation_guard_held() {
         let runner = MockRebootRunner::new(vec![]);
         let reboot = reboot_state(RebootState::Pending(7));
-        let upgrading = Arc::new(AtomicBool::new(true));
+        let operation_guard = Arc::new(tokio::sync::Mutex::new(()));
+        let _hold = operation_guard.lock().await;
         run_scheduled_reboot(
             7,
             0,
             reboot.clone(),
-            upgrading,
+            operation_guard.clone(),
             &runner,
             LINUX_REBOOT_COMMANDS,
         )
@@ -1692,7 +1926,7 @@ mod tests {
             7,
             0,
             reboot.clone(),
-            Arc::new(AtomicBool::new(false)),
+            Arc::new(tokio::sync::Mutex::new(())),
             &runner,
             LINUX_REBOOT_COMMANDS,
         )
@@ -1713,7 +1947,7 @@ mod tests {
                     7,
                     60,
                     reboot,
-                    Arc::new(AtomicBool::new(false)),
+                    Arc::new(tokio::sync::Mutex::new(())),
                     &*runner,
                     LINUX_REBOOT_COMMANDS,
                 )
@@ -1741,6 +1975,7 @@ mod tests {
             pm_version: "1.0.0".to_string(),
             upgrade_handle: Arc::new(std::sync::Mutex::new(None)),
             reboot: Arc::new(std::sync::Mutex::new(RebootState::Idle)),
+            operation_guard: Arc::new(tokio::sync::Mutex::new(())),
             updates: UpdateCache::default(),
             reboot_commands: reboot_commands(),
         }
@@ -1853,7 +2088,7 @@ mod tests {
             7,
             0,
             state.reboot.clone(),
-            state.is_upgrading.clone(),
+            state.operation_guard.clone(),
             &runner,
             LINUX_REBOOT_COMMANDS,
         )
@@ -1960,6 +2195,7 @@ mod tests {
             pm_version: "1.0.0".to_string(),
             upgrade_handle: Arc::new(std::sync::Mutex::new(None)),
             reboot: Arc::new(std::sync::Mutex::new(RebootState::Idle)),
+            operation_guard: Arc::new(tokio::sync::Mutex::new(())),
             updates: UpdateCache::default(),
             reboot_commands: reboot_commands(),
         };
@@ -2102,10 +2338,12 @@ mod tests {
         let tls_config = load_tls_config(&loaded.tls.ca_cert, &loaded.tls.cert, &loaded.tls.key);
         assert!(tls_config.is_ok());
 
+        let cache_ttl =
+            config::update_interval_duration(loaded.package_manager.update_interval_mins).unwrap();
         let pm = get_package_manager(
             loaded.features.auto_clean,
             loaded.features.auto_remove,
-            loaded.package_manager.update_interval_mins,
+            cache_ttl,
         );
         let state = AppState {
             is_upgrading: Arc::new(AtomicBool::new(false)),
@@ -2117,6 +2355,7 @@ mod tests {
             pm_version: "1.0.0".to_string(),
             upgrade_handle: Arc::new(std::sync::Mutex::new(None)),
             reboot: Arc::new(std::sync::Mutex::new(RebootState::Idle)),
+            operation_guard: Arc::new(tokio::sync::Mutex::new(())),
             updates: UpdateCache::default(),
             reboot_commands: reboot_commands(),
         };
@@ -2245,6 +2484,7 @@ mod tests {
             pm_version: "1.0.0".to_string(),
             upgrade_handle: Arc::new(std::sync::Mutex::new(None)),
             reboot: Arc::new(std::sync::Mutex::new(RebootState::Idle)),
+            operation_guard: Arc::new(tokio::sync::Mutex::new(())),
             updates: UpdateCache::default(),
             reboot_commands: reboot_commands(),
         }
@@ -2423,6 +2663,7 @@ mod tests {
             pm_version: "1.0.0".to_string(),
             upgrade_handle: Arc::new(std::sync::Mutex::new(None)),
             reboot: Arc::new(std::sync::Mutex::new(RebootState::Idle)),
+            operation_guard: Arc::new(tokio::sync::Mutex::new(())),
             updates: UpdateCache::default(),
             reboot_commands: reboot_commands(),
         };

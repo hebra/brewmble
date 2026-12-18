@@ -1,4 +1,4 @@
-use super::{CommandRunner, PackageManager, RealCommandRunner};
+use super::{CommandRunner, DetachedCheck, PackageManager, RealCommandRunner};
 use async_trait::async_trait;
 use std::io;
 use std::process::Output;
@@ -7,12 +7,7 @@ use std::sync::Arc;
 use std::sync::Mutex;
 #[cfg(any(target_os = "linux", test))]
 use std::time::{Duration, Instant};
-#[cfg(any(target_os = "linux", test))]
-use tokio::sync::watch;
 use tracing::{error, info, warn};
-
-#[cfg(any(target_os = "linux", test))]
-type UpdateCheckResult = Result<Vec<String>, String>;
 
 pub struct Apt {
     pub runner: Arc<dyn CommandRunner>,
@@ -25,11 +20,11 @@ pub struct Apt {
     /// The update check currently running, shared by every caller that
     /// arrives before it finishes.
     #[cfg(any(target_os = "linux", test))]
-    in_flight: Mutex<Option<watch::Receiver<Option<UpdateCheckResult>>>>,
+    in_flight: DetachedCheck<Vec<String>>,
 }
 
 impl Apt {
-    pub fn new(auto_clean: bool, auto_remove: bool, update_interval_mins: u64) -> Self {
+    pub fn new(auto_clean: bool, auto_remove: bool, cache_ttl: Duration) -> Self {
         Self {
             runner: Arc::new(RealCommandRunner),
             auto_clean,
@@ -37,9 +32,9 @@ impl Apt {
             #[cfg(any(target_os = "linux", test))]
             last_update: Arc::new(Mutex::new(None)),
             #[cfg(any(target_os = "linux", test))]
-            cache_ttl: Duration::from_secs(update_interval_mins * 60),
+            cache_ttl,
             #[cfg(any(target_os = "linux", test))]
-            in_flight: Mutex::new(None),
+            in_flight: DetachedCheck::new(),
         }
     }
 
@@ -53,7 +48,8 @@ impl Apt {
         Self {
             runner,
             cache_ttl,
-            ..Self::new(auto_clean, auto_remove, 0)
+            in_flight: DetachedCheck::new(),
+            ..Self::new(auto_clean, auto_remove, cache_ttl)
         }
     }
 
@@ -143,6 +139,11 @@ async fn check_updates(
     let updates: Vec<String> = stdout
         .lines()
         .filter(|line| line.starts_with("Inst "))
+        .filter(|line| {
+            // Only count upgrades that replace an installed version. New
+            // installs list the candidate version without an old-version bracket.
+            line.split_whitespace().nth(2).map(|t| t.starts_with('[')) == Some(true)
+        })
         .filter_map(|line| line.split_whitespace().nth(1).map(|s| s.to_string()))
         .collect();
 
@@ -152,7 +153,7 @@ async fn check_updates(
 
 impl Default for Apt {
     fn default() -> Self {
-        Self::new(false, false, 360)
+        Self::new(false, false, Duration::from_secs(360 * 60))
     }
 }
 
@@ -194,38 +195,13 @@ impl PackageManager for Apt {
 
     #[cfg(any(target_os = "linux", test))]
     async fn get_updates(&self) -> Result<Vec<String>, Box<dyn std::error::Error + Send + Sync>> {
-        let mut rx = {
-            let mut in_flight = self.in_flight.lock().unwrap_or_else(|p| p.into_inner());
-            match in_flight.as_ref() {
-                Some(rx) if rx.borrow().is_none() && rx.has_changed().is_ok() => {
-                    info!("joining apt update check already in progress");
-                    rx.clone()
-                }
-                _ => {
-                    let (tx, rx) = watch::channel(None);
-                    let check = check_updates(
-                        self.runner.clone(),
-                        self.last_update.clone(),
-                        self.cache_ttl,
-                    );
-                    tokio::spawn(async move {
-                        let _ = tx.send(Some(check.await.map_err(|e| e.to_string())));
-                    });
-                    *in_flight = Some(rx.clone());
-                    rx
-                }
-            }
-        };
-
-        let result = rx
-            .wait_for(Option::is_some)
+        info!("joining apt update check");
+        let runner = self.runner.clone();
+        let last_update = self.last_update.clone();
+        let cache_ttl = self.cache_ttl;
+        self.in_flight
+            .run(move || check_updates(runner, last_update, cache_ttl))
             .await
-            .map_err(|_| "apt update check ended without a result")?;
-        match result.as_ref() {
-            Some(Ok(updates)) => Ok(updates.clone()),
-            Some(Err(e)) => Err(e.clone().into()),
-            None => unreachable!("wait_for only returns once a result is set"),
-        }
     }
 
     #[cfg(all(not(target_os = "linux"), not(test)))]
@@ -444,7 +420,7 @@ mod tests {
     async fn test_apt_get_updates_success() {
         let runner = MockRunner {
             success: true,
-            stdout: "Inst pkg1 (1.0)\nInst pkg2 (2.0)\n".to_string(),
+            stdout: "Inst pkg1 [0.9] (1.0)\nInst pkg2 [1.9] (2.0)\n".to_string(),
             stderr: "".to_string(),
         };
         let apt = Apt::with_runner(
@@ -459,6 +435,32 @@ mod tests {
         assert_eq!(updates.len(), 2);
         assert_eq!(updates[0], "pkg1");
         assert_eq!(updates[1], "pkg2");
+    }
+
+    #[cfg(any(target_os = "linux", test))]
+    #[tokio::test]
+    async fn test_apt_get_updates_excludes_new_installs_removals_and_unrelated() {
+        let stdout = r#"Inst upgrade-pkg [1.0] (2.0 stable)
+Inst new-install-pkg (1.0 stable)
+Remv removed-pkg [1.0]
+Hold held-pkg [1.0] (1.0 stable)
+Inst arch-pkg:amd64 [1.0] (2.0 stable)
+Conf upgrade-pkg (2.0 stable)
+Some random log line
+"#;
+        let runner = MockRunner {
+            success: true,
+            stdout: stdout.to_string(),
+            stderr: "".to_string(),
+        };
+        let apt = Apt::with_runner(
+            Arc::new(runner),
+            false,
+            false,
+            Duration::from_secs(360 * 60),
+        );
+        let updates = apt.get_updates().await.unwrap();
+        assert_eq!(updates, vec!["upgrade-pkg", "arch-pkg:amd64"]);
     }
 
     #[cfg(any(target_os = "linux", test))]
@@ -524,7 +526,7 @@ mod tests {
                 calls.push(format!("{} {}", program, args.join(" ")));
                 Ok(Output {
                     status: ExitStatus::from_raw(0),
-                    stdout: b"Inst pkg1 (1.0)\n".to_vec(),
+                    stdout: b"Inst pkg1 [0.9] (1.0)\n".to_vec(),
                     stderr: b"".to_vec(),
                 })
             }
@@ -569,7 +571,7 @@ mod tests {
 
     #[test]
     fn test_apt_default_config() {
-        let apt = Apt::new(true, true, 120);
+        let apt = Apt::new(true, true, Duration::from_secs(120 * 60));
         assert_eq!(apt.cache_ttl, Duration::from_secs(120 * 60));
         assert!(apt.auto_clean);
         assert!(apt.auto_remove);
@@ -810,18 +812,9 @@ mod tests {
         assert!(timed_out.is_err());
         GatedRunner::open(&gate);
         wait_for_calls(&calls, 2).await;
-        while apt
-            .in_flight
-            .lock()
-            .unwrap()
-            .as_ref()
-            .unwrap()
-            .borrow()
-            .is_none()
-        {
+        while apt.last_update.lock().unwrap().is_none() {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
-        assert!(apt.last_update.lock().unwrap().is_some());
 
         // The next request starts a fresh check but reuses the cached update.
         calls.lock().unwrap().clear();
