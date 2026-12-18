@@ -188,6 +188,8 @@ For Linux systems, a sample systemd service file is provided in the `docs` folde
 
 For macOS, you can run `brewmbled` as a background service for the logged-in user using `launchd`. A sample plist file is provided in the `docs` folder.
 
+> **Important**: Homebrew does not support running as root. The daemon treats Homebrew as unavailable when it runs with effective UID 0 on macOS, and package endpoints return `412 PRECONDITION_FAILED`. Always run the Launch Agent as a non-root user that owns the Homebrew installation and has permission to execute `brew`.
+
 ##### Setup
 
 1. **Copy the plist file**:
@@ -454,7 +456,7 @@ curl --cert client.pem --key client-key.pem --cacert ca.pem \
 **Status codes:**
 
 - `200 OK`: Status returned. Until the first background check after startup finishes, `checking` is `true`, `updates` is empty and `message` is `First update check is still running`; `brewmble status` lists such nodes separately instead of counting them as up to date.
-- `412 PRECONDITION_FAILED`: The detected package manager is not available on this system (e.g., no `apt` or `brew` found).
+- `412 PRECONDITION_FAILED`: The detected package manager is not available on this system (e.g., no `apt` or `brew` found, `brew --version` fails, or the daemon is running as root on macOS).
 - `500 INTERNAL_SERVER_ERROR`: The latest background update check failed.
 
 `GET /status` never runs the package manager. The daemon checks for updates in the background (`apt-get update` + `apt-get -s dist-upgrade`, or `brew update` + `brew outdated`) at startup, every `package_manager.update_interval_mins`, and after each full upgrade; `/status` returns the latest result. The post-upgrade check doesn't reset the interval schedule.
@@ -493,7 +495,7 @@ Only one package operation (dry-run or real upgrade) can run at a time. The `is_
 **Status codes:**
 
 - `200 OK`: Upgrade triggered (or dry-run completed).
-- `412 PRECONDITION_FAILED`: The package manager is not available, or a package operation (dry-run or real upgrade) is already running.
+- `412 PRECONDITION_FAILED`: The package manager is not available (including when Homebrew is unusable or the daemon runs as root on macOS), or a package operation (dry-run or real upgrade) is already running.
 - `423 LOCKED`: A reboot is scheduled or in progress; cancel it first with `DELETE /node/reboot`.
 
 ### `POST /node/reboot`

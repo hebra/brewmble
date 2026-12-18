@@ -20,6 +20,7 @@ use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
 };
+use std::time::Duration;
 use tokio::task::JoinHandle;
 use tower_http::timeout::TimeoutLayer;
 use tower_http::trace::TraceLayer;
@@ -274,6 +275,44 @@ impl Drop for OperationGuard {
     }
 }
 
+const UPGRADE_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(30);
+
+fn register_upgrade_handle(
+    upgrade_handle: &Arc<std::sync::Mutex<Option<JoinHandle<()>>>>,
+    handle: JoinHandle<()>,
+) {
+    let mut guard = upgrade_handle.lock().unwrap_or_else(|e| {
+        warn!("upgrade-handle lock was poisoned; recovering to store new task handle");
+        e.into_inner()
+    });
+    *guard = Some(handle);
+}
+
+async fn shutdown_upgrade_handle(
+    upgrade_handle: Arc<std::sync::Mutex<Option<JoinHandle<()>>>>,
+    timeout: Duration,
+) {
+    let handle = {
+        let mut guard = upgrade_handle.lock().unwrap_or_else(|e| {
+            warn!("upgrade-handle lock was poisoned during shutdown; recovering to drain task");
+            e.into_inner()
+        });
+        guard.take()
+    };
+
+    if let Some(handle) = handle {
+        let abort_handle = handle.abort_handle();
+        match tokio::time::timeout(timeout, handle).await {
+            Ok(Ok(())) => info!("upgrade task finished cleanly"),
+            Ok(Err(e)) => error!("upgrade task panicked or was cancelled: {e}"),
+            Err(_) => {
+                abort_handle.abort();
+                error!("upgrade task did not finish in time; aborted");
+            }
+        }
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     tracing_subscriber::registry()
@@ -443,20 +482,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         error!("https server error: {err}");
     }
 
-    if let Ok(mut guard) = shutdown_state.upgrade_handle.lock() {
-        if let Some(handle) = guard.take() {
-            let abort_handle = handle.abort_handle();
-            let timeout = tokio::time::Duration::from_secs(30);
-            match tokio::time::timeout(timeout, handle).await {
-                Ok(Ok(())) => info!("upgrade task finished cleanly"),
-                Ok(Err(e)) => error!("upgrade task panicked or was cancelled: {e}"),
-                Err(_) => {
-                    abort_handle.abort();
-                    error!("upgrade task did not finish in time; aborted");
-                }
-            }
-        }
-    }
+    shutdown_upgrade_handle(
+        shutdown_state.upgrade_handle.clone(),
+        UPGRADE_SHUTDOWN_TIMEOUT,
+    )
+    .await;
 
     if let Some(mdns) = mdns_daemon {
         if let Err(err) = mdns.shutdown() {
@@ -625,9 +655,7 @@ async fn full_upgrade_handler(
             state.updates.request_refresh();
         });
 
-        if let Ok(mut handle_guard) = state.upgrade_handle.lock() {
-            *handle_guard = Some(handle);
-        }
+        register_upgrade_handle(&state.upgrade_handle, handle);
 
         (
             StatusCode::OK,
@@ -1178,6 +1206,49 @@ mod tests {
         let body = to_bytes(response.into_body(), 1024).await.unwrap();
         let status: StatusResponse = serde_json::from_slice(&body).unwrap();
         assert_eq!(status.message, "the system is not a mock system");
+    }
+
+    #[tokio::test]
+    async fn test_full_upgrade_handler_unavailable() {
+        let state = AppState {
+            is_upgrading: Arc::new(AtomicBool::new(false)),
+            allow_reboot: false,
+            auto_clean: false,
+            auto_remove: false,
+            package_manager: Arc::new(Box::new(MockPackageManager {
+                name: "mock".to_string(),
+                available: false,
+            })),
+            pm_available: false,
+            pm_version: "1.0.0".to_string(),
+            upgrade_handle: Arc::new(std::sync::Mutex::new(None)),
+            reboot: Arc::new(std::sync::Mutex::new(RebootState::Idle)),
+            operation_guard: Arc::new(tokio::sync::Mutex::new(())),
+            updates: UpdateCache::default(),
+            reboot_commands: reboot_commands(),
+        };
+        let app = Router::new()
+            .route(PATH_UPGRADE, post(full_upgrade_handler))
+            .with_state(state.clone());
+
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(PATH_UPGRADE)
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from(r#"{"dry_run":false}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::PRECONDITION_FAILED);
+        let body = to_bytes(response.into_body(), 1024).await.unwrap();
+        let upgrade: UpgradeResponse = serde_json::from_slice(&body).unwrap();
+        assert_eq!(upgrade.message, "the system is not a mock system");
+        assert!(!state.is_upgrading.load(Ordering::SeqCst));
+        assert!(state.operation_guard.try_lock().is_ok());
     }
 
     #[tokio::test]
@@ -2921,5 +2992,59 @@ mod tests {
         assert!(res.is_ok());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn poison_upgrade_handle(handle: &Arc<std::sync::Mutex<Option<JoinHandle<()>>>>) {
+        let cloned = handle.clone();
+        std::thread::spawn(move || {
+            let _guard = cloned.lock().unwrap();
+            panic!("intentional upgrade-handle mutex poisoning");
+        })
+        .join()
+        .unwrap_err();
+    }
+
+    #[tokio::test]
+    async fn test_register_upgrade_handle_recovers_poisoned_lock() {
+        let upgrade_handle = Arc::new(std::sync::Mutex::new(None));
+        poison_upgrade_handle(&upgrade_handle);
+
+        let handle = tokio::spawn(async {});
+        register_upgrade_handle(&upgrade_handle, handle);
+
+        let guard = upgrade_handle.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(guard.is_some());
+    }
+
+    #[tokio::test]
+    async fn test_shutdown_upgrade_handle_recovers_poisoned_lock_and_drains_finished_task() {
+        let upgrade_handle = Arc::new(std::sync::Mutex::new(Some(tokio::spawn(async {}))));
+        poison_upgrade_handle(&upgrade_handle);
+
+        shutdown_upgrade_handle(upgrade_handle.clone(), Duration::from_secs(1)).await;
+
+        let guard = upgrade_handle.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(guard.is_none());
+    }
+
+    #[tokio::test]
+    async fn test_shutdown_upgrade_handle_recovers_poisoned_lock_and_aborts_hung_task() {
+        let completed = Arc::new(AtomicBool::new(false));
+        let completed_clone = completed.clone();
+        let task = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            completed_clone.store(true, Ordering::SeqCst);
+        });
+        let abort_handle = task.abort_handle();
+        let upgrade_handle = Arc::new(std::sync::Mutex::new(Some(task)));
+        poison_upgrade_handle(&upgrade_handle);
+
+        shutdown_upgrade_handle(upgrade_handle.clone(), Duration::from_millis(50)).await;
+
+        let guard = upgrade_handle.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(guard.is_none());
+        assert!(!completed.load(Ordering::SeqCst));
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert!(abort_handle.is_finished());
     }
 }

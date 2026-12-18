@@ -1,12 +1,15 @@
-use super::{CommandRunner, DetachedCheck, PackageManager, RealCommandRunner};
+#[cfg(any(target_os = "linux", test))]
+use super::DetachedCheck;
+use super::{CommandRunner, PackageManager, RealCommandRunner};
 use async_trait::async_trait;
 use std::io;
 use std::process::Output;
 use std::sync::Arc;
 #[cfg(any(target_os = "linux", test))]
 use std::sync::Mutex;
+use std::time::Duration;
 #[cfg(any(target_os = "linux", test))]
-use std::time::{Duration, Instant};
+use std::time::Instant;
 use tracing::{error, info, warn};
 
 pub struct Apt {

@@ -52,6 +52,33 @@ impl Default for Brew {
     }
 }
 
+#[cfg(target_os = "macos")]
+fn effective_uid() -> u32 {
+    unsafe { libc::geteuid() }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn effective_uid() -> u32 {
+    0
+}
+
+fn brew_available(euid: u32, version_probe: impl FnOnce() -> io::Result<Output>) -> bool {
+    #[cfg(target_os = "macos")]
+    if euid == 0 {
+        warn!(
+            "Homebrew is not supported when the daemon runs as root; use a non-root service account"
+        );
+        return false;
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = euid;
+
+    match version_probe() {
+        Ok(output) => output.status.success(),
+        Err(_) => false,
+    }
+}
+
 impl Brew {
     fn run_brew(&self, args: &[&str]) -> io::Result<Output> {
         let paths = ["brew", "/opt/homebrew/bin/brew", "/usr/local/bin/brew"];
@@ -181,7 +208,7 @@ impl PackageManager for Brew {
     }
 
     fn is_available(&self) -> bool {
-        self.run_brew(&["--version"]).is_ok()
+        brew_available(effective_uid(), || self.run_brew(&["--version"]))
     }
 
     async fn get_updates(&self) -> Result<Vec<String>, Box<dyn std::error::Error + Send + Sync>> {
@@ -315,6 +342,62 @@ mod tests {
                 stderr: self.stderr.as_bytes().to_vec(),
             })
         }
+    }
+
+    #[test]
+    fn test_brew_available_non_root_success() {
+        let probe = || {
+            Ok(Output {
+                status: ExitStatus::from_raw(0),
+                stdout: b"Homebrew 4.0.0".to_vec(),
+                stderr: vec![],
+            })
+        };
+        assert!(brew_available(1000, probe));
+    }
+
+    #[test]
+    fn test_brew_available_non_root_command_failure() {
+        let probe = || {
+            Ok(Output {
+                status: ExitStatus::from_raw(1 << 8),
+                stdout: vec![],
+                stderr: vec![],
+            })
+        };
+        assert!(!brew_available(1000, probe));
+    }
+
+    #[test]
+    fn test_brew_available_version_probe_error() {
+        let probe = || Err(io::Error::new(io::ErrorKind::NotFound, "brew not found"));
+        assert!(!brew_available(1000, probe));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn test_brew_available_macos_root_rejected() {
+        let probe = || {
+            Ok(Output {
+                status: ExitStatus::from_raw(0),
+                stdout: b"Homebrew 4.0.0".to_vec(),
+                stderr: vec![],
+            })
+        };
+        assert!(!brew_available(0, probe));
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn test_brew_available_non_macos_uid_zero_unaffected() {
+        let probe = || {
+            Ok(Output {
+                status: ExitStatus::from_raw(0),
+                stdout: b"Homebrew 4.0.0".to_vec(),
+                stderr: vec![],
+            })
+        };
+        assert!(brew_available(0, probe));
     }
 
     #[test]
