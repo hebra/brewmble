@@ -7,10 +7,10 @@ This roadmap outlines the planned development for Brewmble, tracking implementat
 | Phase | Focus Area | Status | Progress |
 | :--- | :--- | :--- | :--- |
 | **Phase 1** | Foundation, Security & Stability | **Completed** | 100% (9/9 items) |
-| **Phase 2** | Performance & Feature Expansion | **Planned / Next Priority** | 0% (0/8 items) |
+| **Phase 2** | Performance & Feature Expansion | **In Progress** | 25% (2/8 items) |
 | **Phase 3** | Advanced Features & Ecosystem | **Future Backlog** | 0% (0/5 items) |
 
-*Overall Completion: 41% (9 of 22 milestones completed)*
+*Overall Completion: 50% (11 of 22 milestones completed)*
 
 ---
 
@@ -33,8 +33,8 @@ Focus on solidifying core architecture, security posture, and developer/operator
 Broadening ecosystem support, query performance, and operational automation to maximize admin productivity across larger fleets.
 
 ### High-Impact Performance & Caching
-- [ ] **Parallel CLI Operations**: Parallelize `brewmble node` and `brewmble version` across targets using worker pools (matching existing `brewmble status` concurrency) to minimize latency on multi-node fleets.
-- [ ] **Daemon Update-List Caching & Single-Flight**: Cache resolved update lists within the TTL window and serialize concurrent refreshes to eliminate APT lock contention and redundant command execution.
+- [x] **Parallel CLI Operations**: Parallelize `brewmble node` and `brewmble version` across targets using worker pools (matching existing `brewmble status` concurrency) to minimize latency on multi-node fleets.
+- [x] **Daemon Update-List Caching & Single-Flight**: Cache resolved update lists within the TTL window and serialize concurrent refreshes to eliminate APT lock contention and redundant command execution.
 
 ### Management & Ecosystem Expansion
 - [ ] **Web Dashboard (MVP)**: Develop a lightweight web interface in the `web/` directory to visualize node statuses and trigger updates from a browser.
