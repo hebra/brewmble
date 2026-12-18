@@ -36,12 +36,13 @@ Shared Rust library located in `rest/` and used by both the CLI and the daemon.
 Brewmble uses **mDNS (Multicast DNS)** for zero-configuration discovery.
 
 - **Service Type**: `_brewmble._tcp.local.`
-- **Instance Name**: `brewmbled-{hostname}`
-- **TXT Properties**: `id={hostname}` and `tls=mtls`
+- **Instance Name**: `brewmbled-{full-hostname-with-hyphens}` (for example, `node.example.test` becomes `brewmbled-node-example-test`). Single-label hostnames retain their existing names. A trailing DNS root dot is omitted from the derivation.
+- **Local Host Name**: the instance name plus `.local.`.
+- **TXT Properties**: `id={hostname}` and `tls=mtls`; `id` preserves the complete configured hostname, independently of the instance name.
 - **Discovery Flow**:
     1. At startup, `brewmbled` registers itself with the mDNS daemon on the local network.
     2. When the CLI runs a `discover` or `status --all` command, it browses for `_brewmble._tcp.local.` services.
-    3. The CLI collects the IP addresses and ports of all responding daemons.
+    3. The CLI collects the IP addresses and ports of all responding daemons. During profile updates it reconciles nodes by the full `id`, then by address. An instance-name change alone does not duplicate a node or clear its certificate pin; an ambiguous legacy first-label name with a different address requires an explicit profile correction.
 
 ---
 

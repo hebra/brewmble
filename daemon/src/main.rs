@@ -875,9 +875,13 @@ fn mdns_properties(hostname: &str) -> Vec<(&str, &str)> {
     vec![("id", hostname), (TXT_TLS, TXT_TLS_VALUE)]
 }
 
+fn mdns_instance_name(hostname: &str) -> String {
+    let normalized = hostname.trim_end_matches('.').replace('.', "-");
+    format!("brewmbled-{normalized}")
+}
+
 fn mdns_host_name(hostname: &str) -> String {
-    let instance_hostname = hostname.split('.').next().unwrap_or(hostname);
-    format!("brewmbled-{instance_hostname}.local.")
+    format!("{}.local.", mdns_instance_name(hostname))
 }
 
 fn register_mdns(port: u16, hostname: &str, ip_addr: Option<IpAddr>) -> Option<ServiceDaemon> {
@@ -892,8 +896,7 @@ fn register_mdns(port: u16, hostname: &str, ip_addr: Option<IpAddr>) -> Option<S
         }
     };
 
-    let instance_hostname = hostname.split('.').next().unwrap_or(hostname);
-    let instance = format!("brewmbled-{instance_hostname}");
+    let instance = mdns_instance_name(hostname);
     let host_name = mdns_host_name(hostname);
     let properties = mdns_properties(hostname);
 
@@ -988,11 +991,25 @@ pub(crate) fn load_tls_config(
 
     let ca_certs: Vec<CertificateDer<'static>> = rustls_pemfile::certs(&mut ca_pem.as_bytes())
         .collect::<Result<Vec<_>, _>>()
-        .map_err(|e| format!("failed to parse CA cert: {e}"))?;
-    let ca_cert = ca_certs.into_iter().next().ok_or("CA cert file is empty")?;
+        .map_err(|e| format!("failed to parse CA cert file '{}': {e}", ca_path.display()))?;
+    if ca_certs.is_empty() {
+        return Err(format!(
+            "CA cert file '{}' contains no certificates",
+            ca_path.display()
+        )
+        .into());
+    }
 
     let mut roots = rustls::RootCertStore::empty();
-    roots.add(ca_cert)?;
+    for (index, ca_cert) in ca_certs.into_iter().enumerate() {
+        roots.add(ca_cert).map_err(|e| {
+            format!(
+                "failed to add CA certificate {} from '{}' as a trust anchor: {e}",
+                index + 1,
+                ca_path.display()
+            )
+        })?;
+    }
 
     let daemon_certs: Vec<CertificateDer<'static>> =
         rustls_pemfile::certs(&mut cert_pem.as_bytes())
@@ -2450,11 +2467,31 @@ mod tests {
     }
 
     #[test]
-    fn test_mdns_host_name() {
-        assert_eq!(mdns_host_name("node1"), "brewmbled-node1.local.");
+    fn test_mdns_instance_name() {
+        assert_eq!(mdns_instance_name("node1"), "brewmbled-node1");
+        assert_eq!(
+            mdns_instance_name("node1.example.com"),
+            "brewmbled-node1-example-com"
+        );
+        assert_eq!(
+            mdns_instance_name("node1.example.com."),
+            "brewmbled-node1-example-com"
+        );
         assert_eq!(
             mdns_host_name("node1.example.com"),
-            "brewmbled-node1.local."
+            "brewmbled-node1-example-com.local."
+        );
+    }
+
+    #[test]
+    fn test_mdns_instance_name_avoids_first_label_collisions() {
+        assert_ne!(
+            mdns_instance_name("node.one.test"),
+            mdns_instance_name("node.two.test")
+        );
+        assert_ne!(
+            mdns_host_name("node.one.test"),
+            mdns_host_name("node.two.test")
         );
     }
 
@@ -2469,20 +2506,45 @@ mod tests {
     }
 
     #[test]
-    fn test_load_tls_config_unparseable_pem() {
-        let dir = std::env::temp_dir().join(format!("brewmble-tls-test-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let ca_path = dir.join("ca.pem");
-        let cert_path = dir.join("daemon.pem");
-        let key_path = dir.join("daemon-key.pem");
-        std::fs::write(&ca_path, "not a pem").unwrap();
-        std::fs::write(&cert_path, "not a pem").unwrap();
-        std::fs::write(&key_path, "not a pem").unwrap();
+    fn test_load_tls_config_rejects_empty_ca_bundle() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ca_cert, ca_key) = generate_test_ca("daemon-ca");
+        let paths = write_test_tls_files(dir.path(), "", &ca_cert, &ca_key);
+        let error = load_tls_config(&paths.0, &paths.1, &paths.2)
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(error.contains("CA cert file"));
+        assert!(error.contains("contains no certificates"));
+    }
 
-        let result = load_tls_config(&ca_path, &cert_path, &key_path);
-        assert!(result.is_err());
+    #[test]
+    fn test_load_tls_config_rejects_invalid_ca_pem() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ca_cert, ca_key) = generate_test_ca("daemon-ca");
+        let invalid_ca =
+            "-----BEGIN CERTIFICATE-----\nnot valid base64!\n-----END CERTIFICATE-----\n";
+        let paths = write_test_tls_files(dir.path(), invalid_ca, &ca_cert, &ca_key);
+        let error = load_tls_config(&paths.0, &paths.1, &paths.2)
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(error.contains("failed to parse CA cert file"));
+    }
 
-        let _ = std::fs::remove_dir_all(&dir);
+    #[test]
+    fn test_load_tls_config_rejects_mixed_invalid_ca_bundle() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ca_cert, ca_key) = generate_test_ca("daemon-ca");
+        let mixed_invalid_ca =
+            format!("{ca_cert}\n-----BEGIN CERTIFICATE-----\nAA==\n-----END CERTIFICATE-----\n");
+        let paths = write_test_tls_files(dir.path(), &mixed_invalid_ca, &ca_cert, &ca_key);
+        let error = load_tls_config(&paths.0, &paths.1, &paths.2)
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(error.contains("failed to add CA certificate 2"));
+        assert!(error.contains("as a trust anchor"));
     }
 
     fn generate_test_ca(cn: &str) -> (String, String) {
@@ -2512,18 +2574,13 @@ mod tests {
 
     fn generate_test_leaf_with_role(
         cn: &str,
-        _ca_cert: &str,
+        ca_cert: &str,
         ca_key: &str,
         eku: ExtendedKeyUsagePurpose,
         role: Option<brewmble_rest::ClientRole>,
     ) -> (String, String) {
         let ca_key = KeyPair::from_pem(ca_key).unwrap();
-        let mut ca_params = CertificateParams::new(Vec::<String>::new()).unwrap();
-        ca_params
-            .distinguished_name
-            .push(DnType::CommonName, "test-ca");
-        ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-        let issuer = Issuer::new(ca_params, ca_key);
+        let issuer = Issuer::from_ca_cert_pem(ca_cert, ca_key).unwrap();
 
         let leaf_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
         let mut params = CertificateParams::new(Vec::<String>::new()).unwrap();
@@ -2539,6 +2596,27 @@ mod tests {
         params.not_after = not_before + time::Duration::days(397);
         let cert = params.signed_by(&leaf_key, &issuer).unwrap();
         (cert.pem(), leaf_key.serialize_pem())
+    }
+
+    fn write_test_tls_files(
+        dir: &Path,
+        ca_bundle: &str,
+        issuer_cert: &str,
+        issuer_key: &str,
+    ) -> (PathBuf, PathBuf, PathBuf) {
+        let (daemon_cert, daemon_key) = generate_test_leaf(
+            "test-daemon",
+            issuer_cert,
+            issuer_key,
+            ExtendedKeyUsagePurpose::ServerAuth,
+        );
+        let ca_path = dir.join("ca.pem");
+        let cert_path = dir.join("daemon.pem");
+        let key_path = dir.join("daemon-key.pem");
+        std::fs::write(&ca_path, ca_bundle).unwrap();
+        std::fs::write(&cert_path, daemon_cert).unwrap();
+        std::fs::write(&key_path, daemon_key).unwrap();
+        (ca_path, cert_path, key_path)
     }
 
     fn router_test_state() -> AppState {
@@ -2681,8 +2759,7 @@ mod tests {
     async fn test_mtls_integration() {
         let _ = rustls::crypto::ring::default_provider().install_default();
 
-        let dir = std::env::temp_dir().join(format!("brewmble-mtls-test-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = tempfile::tempdir().unwrap();
 
         let (ca_cert, ca_key) = generate_test_ca("test-ca");
         let (daemon_cert, daemon_key) = generate_test_leaf(
@@ -2712,9 +2789,9 @@ mod tests {
             ExtendedKeyUsagePurpose::ClientAuth,
         );
 
-        let ca_path = dir.join("ca.pem");
-        let cert_path = dir.join("daemon.pem");
-        let key_path = dir.join("daemon-key.pem");
+        let ca_path = dir.path().join("ca.pem");
+        let cert_path = dir.path().join("daemon.pem");
+        let key_path = dir.path().join("daemon-key.pem");
         std::fs::write(&ca_path, &ca_cert).unwrap();
         std::fs::write(&cert_path, &daemon_cert).unwrap();
         std::fs::write(&key_path, &daemon_key).unwrap();
@@ -2875,7 +2952,72 @@ mod tests {
         assert!(result.is_err());
 
         handle.shutdown();
-        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_mtls_accepts_allowed_clients_from_all_ca_bundle_certificates() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+
+        let dir = tempfile::tempdir().unwrap();
+        let (current_ca, current_key) = generate_test_ca("current-ca");
+        let (rollover_ca, rollover_key) = generate_test_ca("rollover-ca");
+        let ca_bundle = format!("{current_ca}\n{rollover_ca}");
+        let paths = write_test_tls_files(dir.path(), &ca_bundle, &current_ca, &current_key);
+        let (read_cert, read_key) = generate_test_leaf_with_role(
+            "current-client",
+            &current_ca,
+            &current_key,
+            ExtendedKeyUsagePurpose::ClientAuth,
+            Some(brewmble_rest::ClientRole::Read),
+        );
+        let (operator_cert, operator_key) = generate_test_leaf_with_role(
+            "rollover-client",
+            &rollover_ca,
+            &rollover_key,
+            ExtendedKeyUsagePurpose::ClientAuth,
+            Some(brewmble_rest::ClientRole::Operator),
+        );
+        let allowed = [&read_cert, &operator_cert]
+            .into_iter()
+            .map(|cert| {
+                let der = rustls_pemfile::certs(&mut cert.as_bytes())
+                    .next()
+                    .unwrap()
+                    .unwrap();
+                client_auth::fingerprint(der.as_ref())
+            })
+            .collect();
+        let access = client_auth::ClientAccess::new(Some(allowed));
+        let app = build_router(router_test_state(), access);
+        let tls_config = load_tls_config(&paths.0, &paths.1, &paths.2).unwrap();
+        let rustls_config = axum_server::tls_rustls::RustlsConfig::from_config(tls_config);
+        let listener = bind_listener(LOOPBACK, None, DEFAULT_PORT).unwrap();
+        let handle: axum_server::Handle<SocketAddr> = axum_server::Handle::new();
+        let server = axum_server::from_tcp_rustls(listener, rustls_config)
+            .unwrap()
+            .map(client_auth::ClientIdentityAcceptor::new)
+            .handle(handle.clone())
+            .serve(app.into_make_service());
+        tokio::spawn(server);
+        let bound = handle.listening().await.unwrap();
+        let url = format!("https://127.0.0.1:{}{PATH_HEALTH}", bound.port());
+        let ca_root = reqwest::Certificate::from_pem(current_ca.as_bytes()).unwrap();
+
+        for (cert, key) in [(&read_cert, &read_key), (&operator_cert, &operator_key)] {
+            let identity =
+                reqwest::Identity::from_pem(format!("{cert}\n{key}").as_bytes()).unwrap();
+            let client = reqwest::Client::builder()
+                .identity(identity)
+                .tls_certs_only([ca_root.clone()])
+                .tls_danger_accept_invalid_hostnames(true)
+                .https_only(true)
+                .build()
+                .unwrap();
+            let response = client.get(&url).send().await.unwrap();
+            assert_eq!(response.status(), reqwest::StatusCode::OK);
+        }
+
+        handle.shutdown();
     }
 
     #[test]

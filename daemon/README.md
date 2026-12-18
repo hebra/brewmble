@@ -30,7 +30,7 @@ The Brewmble Daemon (`brewmbled`) is a background service that runs on managed n
 
 ## Features
 
-- **mDNS Registration**: Automatically announces itself on the local network as `_brewmble._tcp.local.` with the instance name `brewmbled-<hostname>` and TXT properties `id=<hostname>` and `tls=mtls`. Publishes A/AAAA records under a dedicated `brewmbled-<hostname>.local` host label to avoid colliding with the system mDNS responder. Can be disabled with `server.mdns: false`.
+- **mDNS Registration**: Automatically announces itself on the local network as `_brewmble._tcp.local.` with the instance name `brewmbled-{full-hostname-with-hyphens}` and TXT properties `id=<hostname>` and `tls=mtls`. For example, `node.example.test` is advertised as `brewmbled-node-example-test`. Single-label hostnames retain their existing instance names. Publishes A/AAAA records under a dedicated `brewmbled-{full-hostname-with-hyphens}.local` host label to avoid colliding with the system mDNS responder. Can be disabled with `server.mdns: false`.
 - **Multi-backend Support**: Automatically detects and uses the available package manager (APT or Homebrew).
 - **System Status**: Reports whether the system is up-to-date and lists available updates.
 - **Package Management**: Can trigger a full system upgrade via the detected package manager.
@@ -343,7 +343,7 @@ server:
 
 # TLS / mutual TLS certificates (required)
 tls:
-  # Path to the cluster CA certificate PEM file
+  # Path to the cluster CA certificate PEM file or concatenated CA bundle
   ca_cert: "/etc/brewmble/tls/ca.pem"
 
   # Path to the daemon certificate PEM file
@@ -395,9 +395,11 @@ Each request is then authorized against the client certificate:
 
 Provision the daemon with three PEM files:
 
-- `ca.pem` — cluster CA certificate
+- `ca.pem` — cluster CA certificate, or current and rollover CA PEM certificates concatenated into one bundle
 - `daemon.pem` — daemon leaf certificate (CN = hostname, no SANs)
 - `daemon-key.pem` — daemon private key (PKCS#8)
+
+Every certificate in `ca.pem` becomes a client trust anchor; a single-CA file behaves as before. Startup fails closed if the bundle is empty, cannot be parsed as PEM, or contains any certificate that cannot be added as a trust anchor, and never uses a partially loaded bundle. During rollover, clients signed by either CA can authenticate while both certificates are configured, without changing fingerprint allow-list or role authorization.
 
 Configure their paths in your `brewmbled.yaml` under the `tls:` section, and verify permissions with:
 

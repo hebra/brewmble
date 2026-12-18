@@ -41,6 +41,10 @@ brewmble discover [--timeout <seconds>] [--update-config]
 
 The scan waits up to `--timeout` (or `-t`) seconds for responses (default: `5`). Use `--update-config` (or `-u`) to save discovered daemons to your configuration file.
 
+Daemon instances use `brewmbled-{full-hostname-with-hyphens}` and retain the complete hostname in the `id` TXT property. For example, `node.example.test` is advertised as `brewmbled-node-example-test`. Single-label hostnames retain their existing instance names. The `_brewmble._tcp.local.` service type and `id=<hostname>` / `tls=mtls` TXT properties are unchanged.
+
+Profile reconciliation uses the full `id` before the address. Changing only the advertised instance name therefore does not duplicate a saved node or clear its certificate pin. If an older profile instead contains a legacy first-label name and a different address, rediscovery does not guess that it is the same node; correct that profile entry explicitly. Discovery metadata remains unauthenticated, and mTLS plus certificate pinning still authenticate every connection.
+
 ### Status
 
 Check the status of one or more daemons:

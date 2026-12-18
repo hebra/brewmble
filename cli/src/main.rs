@@ -1731,6 +1731,58 @@ mod tests {
     }
 
     #[test]
+    fn test_merge_nodes_preserves_pin_when_only_instance_changes() {
+        let mut config = Config::default();
+        config.profiles.get_mut("default").unwrap().nodes = vec![NodeConfig {
+            name: Some("node.example.test".to_string()),
+            address: "192.0.2.10:4712".to_string(),
+            fingerprint: Some("aa:bb".to_string()),
+        }];
+
+        let updated = merge_nodes(
+            &mut config,
+            vec![(
+                "192.0.2.10:4712".to_string(),
+                "node.example.test".to_string(),
+            )],
+        );
+
+        assert!(!updated);
+        let nodes = &config.profiles["default"].nodes;
+        assert_eq!(nodes.len(), 1);
+        assert_eq!(nodes[0].name.as_deref(), Some("node.example.test"));
+        assert_eq!(nodes[0].fingerprint.as_deref(), Some("aa:bb"));
+    }
+
+    #[test]
+    fn test_merge_nodes_keeps_ambiguous_legacy_profile_for_explicit_update() {
+        let mut config = Config::default();
+        config.profiles.get_mut("default").unwrap().nodes = vec![NodeConfig {
+            name: Some("node".to_string()),
+            address: "192.0.2.10:4712".to_string(),
+            fingerprint: Some("aa:bb".to_string()),
+        }];
+
+        let updated = merge_nodes(
+            &mut config,
+            vec![(
+                "192.0.2.11:4712".to_string(),
+                "node.example.test".to_string(),
+            )],
+        );
+
+        assert!(updated);
+        let nodes = &config.profiles["default"].nodes;
+        assert_eq!(nodes.len(), 2);
+        assert_eq!(nodes[0].name.as_deref(), Some("node"));
+        assert_eq!(nodes[0].address, "192.0.2.10:4712");
+        assert_eq!(nodes[0].fingerprint.as_deref(), Some("aa:bb"));
+        assert_eq!(nodes[1].name.as_deref(), Some("node.example.test"));
+        assert_eq!(nodes[1].address, "192.0.2.11:4712");
+        assert!(nodes[1].fingerprint.is_none());
+    }
+
+    #[test]
     fn test_merge_nodes_clears_fingerprint_on_address_change() {
         let mut config = Config::default();
         config.profiles.get_mut("default").unwrap().nodes = vec![NodeConfig {
