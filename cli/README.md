@@ -86,6 +86,12 @@ brewmble node --reboot <node>
 # or: brewmble node -r <node>
 ```
 
+`node --list` only prints the selected node names and never contacts the network.
+
+Multi-target upgrades, dry-runs, and reboots are dispatched concurrently using bounded Rayon workers. The CLI attempts every selected node, even after other nodes fail. Output is rendered in target-selection order, so results stay deterministic even when nodes respond out of order. If any node fails certificate verification, connection, HTTP-status, or response decoding, the command exits unsuccessfully after all attempts finish. Remote operations cannot be rolled back once sent; a failure on one node does not undo changes on another.
+
+Newly learned certificate pins are collected and persisted in one serialized configuration update after all workers finish. If that save fails, the CLI reports that pins were not saved and leaves the previously persisted configuration intact. Daemon-side coordination, such as upgrade exclusion and reboot permissions, remains unchanged.
+
 ### Certificate Management
 
 Initialize the cluster CA and issue certificates for daemons and this CLI:
@@ -180,6 +186,8 @@ Show the CLI version together with the daemon versions of the nodes in the activ
 ```bash
 brewmble version
 ```
+
+The local CLI entry is always printed first. Daemon requests are dispatched concurrently using bounded Rayon workers, and version rows follow active-profile node order regardless of response order. Connection errors, HTTP errors, malformed responses, and certificate-pin mismatches are reported per node and cause an unsuccessful exit after all nodes finish. Successfully learned pins are saved together; if the configuration update fails, the CLI reports that pins were not saved and preserves the prior file.
 
 ## Security
 

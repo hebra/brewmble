@@ -13,7 +13,7 @@ use std::fmt::Write as _;
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tabwriter::TabWriter;
@@ -160,10 +160,10 @@ fn update_node_fingerprint(config: &mut Config, address: &str, fingerprint: &str
     }
 }
 
-fn save_learned_status_pins(
+fn save_learned_pins(
     path: &Path,
     profile_name: &str,
-    learned_pins: Vec<(&NodeConfig, String)>,
+    learned_pins: Vec<(String, String)>,
 ) -> Result<(), Box<dyn Error>> {
     if learned_pins.is_empty() {
         return Ok(());
@@ -173,11 +173,8 @@ fn save_learned_status_pins(
         return Ok(());
     };
     let mut updated = false;
-    for (target, fingerprint) in learned_pins {
-        if let Some(node) = profile
-            .nodes
-            .iter_mut()
-            .find(|n| n.address == target.address)
+    for (address, fingerprint) in learned_pins {
+        if let Some(node) = profile.nodes.iter_mut().find(|n| n.address == address)
             && node.fingerprint.is_none()
         {
             println!("Pinned {} {}", pin::node_name(node), fingerprint);
@@ -186,7 +183,9 @@ fn save_learned_status_pins(
         }
     }
     if updated {
-        save_config(path, &latest)?;
+        save_config(path, &latest).map_err(|e| -> Box<dyn Error> {
+            format!("learned certificate pins were not saved: {e}").into()
+        })?;
     }
     Ok(())
 }
@@ -279,6 +278,18 @@ pub(crate) fn get_default_timeout() -> Duration {
                 .or_else(|| humantime::parse_duration(&v).ok())
         })
         .unwrap_or(Duration::from_secs(60))
+}
+
+fn execute_parallel<T, F>(targets: &[NodeConfig], work: F) -> Vec<(NodeConfig, Result<T, String>)>
+where
+    F: Fn(&NodeConfig) -> Result<T, String> + Sync + Send,
+    T: Send,
+{
+    use rayon::prelude::*;
+    targets
+        .par_iter()
+        .map(|node| (node.clone(), work(node)))
+        .collect()
 }
 
 #[derive(Parser)]
@@ -530,7 +541,11 @@ fn main() -> Result<(), Box<dyn Error>> {
             export::run_export(&config, &ca::KeyringStore, &output, force, &config_path)
         }
         Some(Commands::Import { .. }) => unreachable!("imports are handled before loading config"),
-        Some(Commands::Version) => run_version(&mut config, &config_path),
+        Some(Commands::Version) => {
+            let clients = pin::PinnedClients::load()?;
+            let mut stdout = io::stdout();
+            run_version(&mut config, &config_path, &clients, &mut stdout)
+        }
         None => {
             // This case might be reached if only options are provided but no command.
             // However, clap handles --help and --version automatically.
@@ -1574,6 +1589,944 @@ mod tests {
     }
 
     #[test]
+    fn test_execute_parallel_preserves_order() {
+        let nodes = vec![
+            NodeConfig {
+                name: Some("a".to_string()),
+                address: "1".to_string(),
+                fingerprint: None,
+            },
+            NodeConfig {
+                name: Some("b".to_string()),
+                address: "2".to_string(),
+                fingerprint: None,
+            },
+            NodeConfig {
+                name: Some("c".to_string()),
+                address: "3".to_string(),
+                fingerprint: None,
+            },
+        ];
+
+        let results = execute_parallel(&nodes, |node| Ok(node.address.clone()));
+
+        assert_eq!(results.len(), 3);
+        assert_eq!(results[0].0.address, "1");
+        assert_eq!(results[0].1.as_ref().unwrap(), "1");
+        assert_eq!(results[1].0.address, "2");
+        assert_eq!(results[2].0.address, "3");
+    }
+
+    #[test]
+    fn test_execute_parallel_bounds_concurrency_and_drains() {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build()
+            .unwrap();
+        let nodes: Vec<NodeConfig> = (0..4)
+            .map(|i| NodeConfig {
+                name: Some(format!("node-{i}")),
+                address: i.to_string(),
+                fingerprint: None,
+            })
+            .collect();
+
+        let active = Arc::new(AtomicUsize::new(0));
+        let max_active = Arc::new(AtomicUsize::new(0));
+
+        let (results, elapsed) = pool.install(|| {
+            let start = Instant::now();
+            let results = execute_parallel(&nodes, |node| {
+                let current = active.fetch_add(1, Ordering::SeqCst) + 1;
+                max_active.fetch_max(current, Ordering::SeqCst);
+                std::thread::sleep(Duration::from_millis(50));
+                active.fetch_sub(1, Ordering::SeqCst);
+                Ok(node.address.clone())
+            });
+            (results, start.elapsed())
+        });
+
+        assert_eq!(results.len(), 4);
+        for (i, (node, result)) in results.iter().enumerate() {
+            assert_eq!(node.address, i.to_string());
+            assert_eq!(result.as_ref().unwrap(), &i.to_string());
+        }
+        assert!(
+            max_active.load(Ordering::SeqCst) <= 2,
+            "active work exceeded pool size"
+        );
+        assert!(
+            elapsed >= Duration::from_millis(75),
+            "work finished too quickly to have been bounded"
+        );
+        assert!(
+            elapsed < Duration::from_millis(250),
+            "work took too long for concurrent execution"
+        );
+    }
+
+    #[test]
+    fn test_execute_parallel_isolates_failures() {
+        let nodes = vec![
+            NodeConfig {
+                name: Some("ok".to_string()),
+                address: "ok".to_string(),
+                fingerprint: None,
+            },
+            NodeConfig {
+                name: Some("err".to_string()),
+                address: "err".to_string(),
+                fingerprint: None,
+            },
+        ];
+
+        let results = execute_parallel(&nodes, |node| {
+            if node.address == "err" {
+                Err("boom".to_string())
+            } else {
+                Ok("success".to_string())
+            }
+        });
+
+        assert_eq!(results.len(), 2);
+        assert_eq!(results[0].1.as_ref().unwrap(), "success");
+        assert_eq!(results[1].1.as_ref().unwrap_err(), "boom");
+    }
+
+    #[test]
+    fn test_parallel_pin_mismatch_fails_without_request() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let (ca_pem, server_cert, server_key, client_cert, client_key) = pin::test_certs();
+        let (addr1, server1) =
+            pin::run_tls_server_with_count(&ca_pem, &server_cert, &server_key, 1);
+        let (addr2, server2) =
+            pin::run_tls_server_with_count(&ca_pem, &server_cert, &server_key, 2);
+
+        let clients = pin::PinnedClients::for_test(
+            ca_pem,
+            pin::load_client_cert_from_pem(&client_cert, &client_key),
+            Duration::from_secs(5),
+        );
+
+        let nodes = vec![
+            NodeConfig {
+                name: Some("mismatch".to_string()),
+                address: addr1.to_string(),
+                fingerprint: Some("wrong-pin".to_string()),
+            },
+            NodeConfig {
+                name: Some("unpinned".to_string()),
+                address: addr2.to_string(),
+                fingerprint: None,
+            },
+        ];
+
+        let results = execute_parallel(&nodes, |node| {
+            let (client, _) = clients.connect(node).map_err(|e| e.to_string())?;
+            let url = format!("{}{}", resolve_url(&node.address), PATH_STATUS);
+            client.get(&url).send().map_err(|e| e.to_string())?;
+            Ok("sent".to_string())
+        });
+
+        let bytes1 = server1.join().unwrap();
+        let bytes2 = server2.join().unwrap();
+
+        assert_eq!(results.len(), 2);
+        assert!(results[0].1.is_err());
+        assert!(
+            results[0]
+                .1
+                .as_ref()
+                .unwrap_err()
+                .contains("fingerprint mismatch")
+        );
+        assert_eq!(bytes1, vec![0]);
+        assert!(results[1].1.is_ok());
+        assert_eq!(bytes2.len(), 2);
+        assert_eq!(bytes2[0], 0);
+        assert!(bytes2[1] > 0);
+    }
+
+    #[test]
+    fn test_parallel_untrusted_cert_fails_without_request() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let (ca1_pem, trusted_cert, trusted_key, client_cert, client_key) = pin::test_certs();
+        let (ca2_pem, untrusted_cert, untrusted_key, _, _) = pin::test_certs();
+
+        let (trusted_addr, trusted_server) =
+            pin::run_tls_server_with_count(&ca1_pem, &trusted_cert, &trusted_key, 2);
+        let (untrusted_addr, untrusted_server) =
+            pin::run_tls_server_with_count(&ca2_pem, &untrusted_cert, &untrusted_key, 1);
+
+        let clients = pin::PinnedClients::for_test(
+            ca1_pem,
+            pin::load_client_cert_from_pem(&client_cert, &client_key),
+            Duration::from_secs(5),
+        );
+
+        let nodes = vec![
+            NodeConfig {
+                name: Some("untrusted".to_string()),
+                address: untrusted_addr.to_string(),
+                fingerprint: None,
+            },
+            NodeConfig {
+                name: Some("trusted".to_string()),
+                address: trusted_addr.to_string(),
+                fingerprint: None,
+            },
+        ];
+
+        let results = execute_parallel(&nodes, |node| {
+            let (client, _) = clients.connect(node).map_err(|e| e.to_string())?;
+            let url = format!("{}{}", resolve_url(&node.address), PATH_STATUS);
+            client.get(&url).send().map_err(|e| e.to_string())?;
+            Ok("sent".to_string())
+        });
+
+        let untrusted_bytes = untrusted_server.join().unwrap();
+        let trusted_bytes = trusted_server.join().unwrap();
+
+        assert_eq!(results.len(), 2);
+        assert!(results[0].1.is_err());
+        assert!(results[1].1.is_ok());
+        assert_eq!(untrusted_bytes, vec![0]);
+        assert_eq!(trusted_bytes.len(), 2);
+        assert_eq!(trusted_bytes[0], 0);
+        assert!(trusted_bytes[1] > 0);
+    }
+
+    fn status_response_body(version: &str) -> Vec<u8> {
+        let body = format!(
+            "{{\"message\":\"ok\",\"updates\":[],\"is_upgrading\":false,\"daemon_version\":\"{version}\"}}"
+        );
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{}",
+            body.len(),
+            body
+        )
+        .into_bytes()
+    }
+
+    fn version_config_with_nodes(nodes: Vec<NodeConfig>, name: &str) -> (Config, PathBuf, PathBuf) {
+        let mut config = Config::default();
+        config.profiles.get_mut("default").unwrap().nodes = nodes;
+        let dir =
+            std::env::temp_dir().join(format!("brewmble_version_{name}_{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let path = dir.join("config.yaml");
+        save_config(&path, &config).unwrap();
+        (config, path, dir)
+    }
+
+    #[test]
+    fn test_run_version_renders_in_selection_order() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let (ca_pem, server_cert, server_key, client_cert, client_key) = pin::test_certs();
+        let response = status_response_body("1.0.0");
+
+        let (addr1, server1) = pin::run_tls_server_with_count_and_delay(
+            &ca_pem,
+            &server_cert,
+            &server_key,
+            2,
+            Duration::from_millis(200),
+            &response,
+        );
+        let (addr2, server2) = pin::run_tls_server_with_count_and_delay(
+            &ca_pem,
+            &server_cert,
+            &server_key,
+            2,
+            Duration::ZERO,
+            &response,
+        );
+
+        let clients = pin::PinnedClients::for_test(
+            ca_pem,
+            pin::load_client_cert_from_pem(&client_cert, &client_key),
+            Duration::from_secs(5),
+        );
+
+        let (mut config, path, dir) = version_config_with_nodes(
+            vec![
+                NodeConfig {
+                    name: Some("slow".to_string()),
+                    address: addr1.to_string(),
+                    fingerprint: None,
+                },
+                NodeConfig {
+                    name: Some("fast".to_string()),
+                    address: addr2.to_string(),
+                    fingerprint: None,
+                },
+            ],
+            "order",
+        );
+
+        let mut output = Vec::new();
+        let result = run_version(&mut config, &path, &clients, &mut output);
+
+        server1.join().unwrap();
+        server2.join().unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+
+        assert!(result.is_ok());
+        let text = String::from_utf8(output).unwrap();
+        assert!(text.contains("CLI (local)"));
+        let slow_pos = text.find("slow").expect("slow in output");
+        let fast_pos = text.find("fast").expect("fast in output");
+        assert!(slow_pos < fast_pos, "output should follow selection order");
+    }
+
+    #[test]
+    fn test_run_version_aggregates_failures() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let (ca_pem, server_cert, server_key, client_cert, client_key) = pin::test_certs();
+        let response = status_response_body("1.0.0");
+
+        let (good_addr, good_server) = pin::run_tls_server_with_count_and_delay(
+            &ca_pem,
+            &server_cert,
+            &server_key,
+            2,
+            Duration::ZERO,
+            &response,
+        );
+        let (bad_addr, bad_server) =
+            pin::run_tls_server_with_count(&ca_pem, &server_cert, &server_key, 1);
+
+        let clients = pin::PinnedClients::for_test(
+            ca_pem,
+            pin::load_client_cert_from_pem(&client_cert, &client_key),
+            Duration::from_secs(5),
+        );
+
+        let (mut config, path, dir) = version_config_with_nodes(
+            vec![
+                NodeConfig {
+                    name: Some("good".to_string()),
+                    address: good_addr.to_string(),
+                    fingerprint: None,
+                },
+                NodeConfig {
+                    name: Some("bad".to_string()),
+                    address: bad_addr.to_string(),
+                    fingerprint: Some("wrong".to_string()),
+                },
+            ],
+            "mixed",
+        );
+
+        let mut output = Vec::new();
+        let result = run_version(&mut config, &path, &clients, &mut output);
+
+        good_server.join().unwrap();
+        bad_server.join().unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+
+        assert!(result.is_err());
+        let text = String::from_utf8(output).unwrap();
+        assert!(
+            text.lines()
+                .any(|line| line.contains("good") && line.contains("1.0.0"))
+        );
+        assert!(
+            text.lines()
+                .any(|line| line.contains("bad") && line.contains("Error:"))
+        );
+    }
+
+    #[test]
+    fn test_run_version_all_success() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let (ca_pem, server_cert, server_key, client_cert, client_key) = pin::test_certs();
+        let response = status_response_body("2.0.0");
+
+        let (addr1, server1) = pin::run_tls_server_with_count_and_delay(
+            &ca_pem,
+            &server_cert,
+            &server_key,
+            2,
+            Duration::ZERO,
+            &response,
+        );
+        let (addr2, server2) = pin::run_tls_server_with_count_and_delay(
+            &ca_pem,
+            &server_cert,
+            &server_key,
+            2,
+            Duration::ZERO,
+            &response,
+        );
+
+        let clients = pin::PinnedClients::for_test(
+            ca_pem,
+            pin::load_client_cert_from_pem(&client_cert, &client_key),
+            Duration::from_secs(5),
+        );
+
+        let (mut config, path, dir) = version_config_with_nodes(
+            vec![
+                NodeConfig {
+                    name: Some("one".to_string()),
+                    address: addr1.to_string(),
+                    fingerprint: None,
+                },
+                NodeConfig {
+                    name: Some("two".to_string()),
+                    address: addr2.to_string(),
+                    fingerprint: None,
+                },
+            ],
+            "all_ok",
+        );
+
+        let mut output = Vec::new();
+        let result = run_version(&mut config, &path, &clients, &mut output);
+
+        server1.join().unwrap();
+        server2.join().unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+
+        assert!(result.is_ok());
+        let text = String::from_utf8(output).unwrap();
+        assert!(
+            text.lines()
+                .any(|line| line.contains("one") && line.contains("2.0.0"))
+        );
+        assert!(
+            text.lines()
+                .any(|line| line.contains("two") && line.contains("2.0.0"))
+        );
+    }
+
+    #[test]
+    fn test_run_version_all_pin_failed() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let (ca_pem, server_cert, server_key, client_cert, client_key) = pin::test_certs();
+
+        let (addr1, server1) =
+            pin::run_tls_server_with_count(&ca_pem, &server_cert, &server_key, 1);
+        let (addr2, server2) =
+            pin::run_tls_server_with_count(&ca_pem, &server_cert, &server_key, 1);
+
+        let clients = pin::PinnedClients::for_test(
+            ca_pem,
+            pin::load_client_cert_from_pem(&client_cert, &client_key),
+            Duration::from_secs(5),
+        );
+
+        let (mut config, path, dir) = version_config_with_nodes(
+            vec![
+                NodeConfig {
+                    name: Some("one".to_string()),
+                    address: addr1.to_string(),
+                    fingerprint: Some("wrong".to_string()),
+                },
+                NodeConfig {
+                    name: Some("two".to_string()),
+                    address: addr2.to_string(),
+                    fingerprint: Some("wrong".to_string()),
+                },
+            ],
+            "all_fail",
+        );
+
+        let mut output = Vec::new();
+        let result = run_version(&mut config, &path, &clients, &mut output);
+
+        server1.join().unwrap();
+        server2.join().unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+
+        assert!(result.is_err());
+        let text = String::from_utf8(output).unwrap();
+        assert!(!text.contains("one\t"));
+        assert!(!text.contains("two\t"));
+    }
+
+    #[test]
+    fn test_run_version_save_failure_reports_unsaved_pins() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let (ca_pem, server_cert, server_key, client_cert, client_key) = pin::test_certs();
+        let response = status_response_body("1.0.0");
+
+        let (addr, server) = pin::run_tls_server_with_count_and_delay(
+            &ca_pem,
+            &server_cert,
+            &server_key,
+            2,
+            Duration::ZERO,
+            &response,
+        );
+
+        let clients = pin::PinnedClients::for_test(
+            ca_pem,
+            pin::load_client_cert_from_pem(&client_cert, &client_key),
+            Duration::from_secs(5),
+        );
+
+        let dir =
+            std::env::temp_dir().join(format!("brewmble_version_save_{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.yaml");
+        let mut config = Config::default();
+        config.profiles.get_mut("default").unwrap().nodes = vec![NodeConfig {
+            name: Some("one".to_string()),
+            address: addr.to_string(),
+            fingerprint: None,
+        }];
+        save_config(&path, &config).unwrap();
+
+        fs::create_dir(path.with_extension("tmp")).unwrap();
+
+        let mut output = Vec::new();
+        let result = run_version(&mut config, &path, &clients, &mut output);
+
+        server.join().unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+
+        assert!(result.is_err());
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("learned certificate pins were not saved")
+        );
+    }
+
+    fn node_config_with_nodes(nodes: Vec<NodeConfig>, name: &str) -> (Config, PathBuf, PathBuf) {
+        let mut config = Config::default();
+        config.profiles.get_mut("default").unwrap().nodes = nodes;
+        let dir = std::env::temp_dir().join(format!("brewmble_node_{name}_{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let path = dir.join("config.yaml");
+        save_config(&path, &config).unwrap();
+        (config, path, dir)
+    }
+
+    #[test]
+    fn test_run_node_upgrade_request_contract() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let (ca_pem, server_cert, server_key, client_cert, client_key) = pin::test_certs();
+
+        let (addr1, recorder1) =
+            pin::run_tls_request_recorder(&ca_pem, &server_cert, &server_key, 2);
+        let (addr2, recorder2) =
+            pin::run_tls_request_recorder(&ca_pem, &server_cert, &server_key, 2);
+
+        let clients = pin::PinnedClients::for_test(
+            ca_pem,
+            pin::load_client_cert_from_pem(&client_cert, &client_key),
+            Duration::from_secs(5),
+        );
+
+        let (mut config, path, dir) = node_config_with_nodes(
+            vec![
+                NodeConfig {
+                    name: Some("one".to_string()),
+                    address: addr1.to_string(),
+                    fingerprint: None,
+                },
+                NodeConfig {
+                    name: Some("two".to_string()),
+                    address: addr2.to_string(),
+                    fingerprint: None,
+                },
+            ],
+            "upgrade_contract",
+        );
+
+        let mut output = Vec::new();
+        let result = run_node_with_clients(
+            true,
+            false,
+            false,
+            false,
+            vec![],
+            &mut config,
+            &path,
+            &mut output,
+            &clients,
+        );
+
+        let bodies1 = recorder1.join().unwrap();
+        let bodies2 = recorder2.join().unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+
+        if let Err(ref e) = result {
+            eprintln!("upgrade contract error: {e}");
+            eprintln!("output: {}", String::from_utf8_lossy(&output));
+        }
+        assert!(result.is_ok());
+        assert_eq!(bodies1.len(), 2);
+        assert_eq!(bodies2.len(), 2);
+        assert!(bodies1[1].contains("\"dry_run\":false"));
+        assert!(bodies2[1].contains("\"dry_run\":false"));
+    }
+
+    #[test]
+    fn test_run_node_dry_run_request_contract() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let (ca_pem, server_cert, server_key, client_cert, client_key) = pin::test_certs();
+
+        let (addr, recorder) = pin::run_tls_request_recorder(&ca_pem, &server_cert, &server_key, 2);
+
+        let clients = pin::PinnedClients::for_test(
+            ca_pem,
+            pin::load_client_cert_from_pem(&client_cert, &client_key),
+            Duration::from_secs(5),
+        );
+
+        let (mut config, path, dir) = node_config_with_nodes(
+            vec![NodeConfig {
+                name: Some("one".to_string()),
+                address: addr.to_string(),
+                fingerprint: None,
+            }],
+            "dry_run_contract",
+        );
+
+        let mut output = Vec::new();
+        let result = run_node_with_clients(
+            true,
+            false,
+            true,
+            false,
+            vec![],
+            &mut config,
+            &path,
+            &mut output,
+            &clients,
+        );
+
+        let bodies = recorder.join().unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+
+        assert!(result.is_ok());
+        assert_eq!(bodies.len(), 2);
+        assert!(bodies[1].contains("\"dry_run\":true"));
+    }
+
+    #[test]
+    fn test_run_node_reboot_request_contract() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let (ca_pem, server_cert, server_key, client_cert, client_key) = pin::test_certs();
+
+        let (addr, recorder) = pin::run_tls_request_recorder(&ca_pem, &server_cert, &server_key, 2);
+
+        let clients = pin::PinnedClients::for_test(
+            ca_pem,
+            pin::load_client_cert_from_pem(&client_cert, &client_key),
+            Duration::from_secs(5),
+        );
+
+        let (mut config, path, dir) = node_config_with_nodes(
+            vec![NodeConfig {
+                name: Some("one".to_string()),
+                address: addr.to_string(),
+                fingerprint: None,
+            }],
+            "reboot_contract",
+        );
+
+        let mut output = Vec::new();
+        let result = run_node_with_clients(
+            false,
+            true,
+            false,
+            false,
+            vec![],
+            &mut config,
+            &path,
+            &mut output,
+            &clients,
+        );
+
+        let bodies = recorder.join().unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+
+        assert!(result.is_ok());
+        assert_eq!(bodies.len(), 2);
+        assert!(bodies[1].contains("delay_secs"));
+    }
+
+    #[test]
+    fn test_run_node_renders_in_selection_order() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let (ca_pem, server_cert, server_key, client_cert, client_key) = pin::test_certs();
+
+        let (addr1, server1) = pin::run_tls_request_recorder(&ca_pem, &server_cert, &server_key, 2);
+        let (addr2, server2) = pin::run_tls_request_recorder(&ca_pem, &server_cert, &server_key, 2);
+
+        let clients = pin::PinnedClients::for_test(
+            ca_pem,
+            pin::load_client_cert_from_pem(&client_cert, &client_key),
+            Duration::from_secs(5),
+        );
+
+        let (mut config, path, dir) = node_config_with_nodes(
+            vec![
+                NodeConfig {
+                    name: Some("first".to_string()),
+                    address: addr1.to_string(),
+                    fingerprint: None,
+                },
+                NodeConfig {
+                    name: Some("second".to_string()),
+                    address: addr2.to_string(),
+                    fingerprint: None,
+                },
+            ],
+            "order",
+        );
+
+        let mut output = Vec::new();
+        let result = run_node_with_clients(
+            true,
+            false,
+            false,
+            false,
+            vec![],
+            &mut config,
+            &path,
+            &mut output,
+            &clients,
+        );
+
+        server1.join().unwrap();
+        server2.join().unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+
+        assert!(result.is_ok());
+        let text = String::from_utf8(output).unwrap();
+        let first_pos = text.find("first").expect("first in output");
+        let second_pos = text.find("second").expect("second in output");
+        assert!(first_pos < second_pos);
+    }
+
+    #[test]
+    fn test_run_node_partial_failure() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let (ca_pem, server_cert, server_key, client_cert, client_key) = pin::test_certs();
+
+        let (good_addr, good_server) =
+            pin::run_tls_request_recorder(&ca_pem, &server_cert, &server_key, 2);
+        let (bad_addr, bad_server) =
+            pin::run_tls_server_with_count(&ca_pem, &server_cert, &server_key, 1);
+
+        let clients = pin::PinnedClients::for_test(
+            ca_pem,
+            pin::load_client_cert_from_pem(&client_cert, &client_key),
+            Duration::from_secs(5),
+        );
+
+        let (mut config, path, dir) = node_config_with_nodes(
+            vec![
+                NodeConfig {
+                    name: Some("good".to_string()),
+                    address: good_addr.to_string(),
+                    fingerprint: None,
+                },
+                NodeConfig {
+                    name: Some("bad".to_string()),
+                    address: bad_addr.to_string(),
+                    fingerprint: Some("wrong".to_string()),
+                },
+            ],
+            "partial",
+        );
+
+        let mut output = Vec::new();
+        let result = run_node_with_clients(
+            true,
+            false,
+            false,
+            false,
+            vec![],
+            &mut config,
+            &path,
+            &mut output,
+            &clients,
+        );
+
+        good_server.join().unwrap();
+        bad_server.join().unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+
+        assert!(result.is_err());
+        let text = String::from_utf8(output).unwrap();
+        assert!(
+            text.lines()
+                .any(|line| line.contains("good") && !line.contains("Error:"))
+        );
+        assert!(
+            text.lines()
+                .any(|line| line.contains("bad") && line.contains("Error:"))
+        );
+    }
+
+    #[test]
+    fn test_run_node_malformed_response_fails() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let (ca_pem, server_cert, server_key, client_cert, client_key) = pin::test_certs();
+
+        let (addr, server) = pin::run_tls_server_with_count_and_delay(
+            &ca_pem,
+            &server_cert,
+            &server_key,
+            2,
+            Duration::ZERO,
+            b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\n\r\nnot json",
+        );
+
+        let clients = pin::PinnedClients::for_test(
+            ca_pem,
+            pin::load_client_cert_from_pem(&client_cert, &client_key),
+            Duration::from_secs(5),
+        );
+
+        let (mut config, path, dir) = node_config_with_nodes(
+            vec![NodeConfig {
+                name: Some("one".to_string()),
+                address: addr.to_string(),
+                fingerprint: None,
+            }],
+            "malformed",
+        );
+
+        let mut output = Vec::new();
+        let result = run_node_with_clients(
+            true,
+            false,
+            false,
+            false,
+            vec![],
+            &mut config,
+            &path,
+            &mut output,
+            &clients,
+        );
+
+        server.join().unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+
+        assert!(result.is_err());
+        let text = String::from_utf8(output).unwrap();
+        assert!(text.contains("one") && text.contains("Error:"));
+    }
+
+    #[test]
+    fn test_run_node_save_failure_reports_unsaved_pins() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let (ca_pem, server_cert, server_key, client_cert, client_key) = pin::test_certs();
+
+        let (addr, server) = pin::run_tls_request_recorder(&ca_pem, &server_cert, &server_key, 2);
+
+        let clients = pin::PinnedClients::for_test(
+            ca_pem,
+            pin::load_client_cert_from_pem(&client_cert, &client_key),
+            Duration::from_secs(5),
+        );
+
+        let dir = std::env::temp_dir().join(format!("brewmble_node_save_{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.yaml");
+        let mut config = Config::default();
+        config.profiles.get_mut("default").unwrap().nodes = vec![NodeConfig {
+            name: Some("one".to_string()),
+            address: addr.to_string(),
+            fingerprint: None,
+        }];
+        save_config(&path, &config).unwrap();
+
+        fs::create_dir(path.with_extension("tmp")).unwrap();
+
+        let mut output = Vec::new();
+        let result = run_node_with_clients(
+            true,
+            false,
+            false,
+            false,
+            vec![],
+            &mut config,
+            &path,
+            &mut output,
+            &clients,
+        );
+
+        server.join().unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+
+        assert!(result.is_err());
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("learned certificate pins were not saved")
+        );
+    }
+
+    #[test]
+    fn test_run_node_all_pin_failed() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let (ca_pem, server_cert, server_key, client_cert, client_key) = pin::test_certs();
+
+        let (addr1, server1) =
+            pin::run_tls_server_with_count(&ca_pem, &server_cert, &server_key, 1);
+        let (addr2, server2) =
+            pin::run_tls_server_with_count(&ca_pem, &server_cert, &server_key, 1);
+
+        let clients = pin::PinnedClients::for_test(
+            ca_pem,
+            pin::load_client_cert_from_pem(&client_cert, &client_key),
+            Duration::from_secs(5),
+        );
+
+        let (mut config, path, dir) = node_config_with_nodes(
+            vec![
+                NodeConfig {
+                    name: Some("one".to_string()),
+                    address: addr1.to_string(),
+                    fingerprint: Some("wrong".to_string()),
+                },
+                NodeConfig {
+                    name: Some("two".to_string()),
+                    address: addr2.to_string(),
+                    fingerprint: Some("wrong".to_string()),
+                },
+            ],
+            "all_fail",
+        );
+
+        let mut output = Vec::new();
+        let result = run_node_with_clients(
+            true,
+            false,
+            false,
+            false,
+            vec![],
+            &mut config,
+            &path,
+            &mut output,
+            &clients,
+        );
+
+        server1.join().unwrap();
+        server2.join().unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+
+        assert!(result.is_err());
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("no targets passed certificate pin verification")
+        );
+    }
+
+    #[test]
     fn test_merge_nodes() {
         let mut config = Config::default();
         config.profiles.get_mut("default").unwrap().nodes = vec![NodeConfig {
@@ -1618,7 +2571,6 @@ mod tests {
             node("removed:4712", None),
         ];
         save_config(&path, &config).unwrap();
-        let original = load_config(&path).unwrap();
 
         config.active_profile = "other".to_string();
         config.profiles.get_mut("default").unwrap().nodes = vec![
@@ -1633,16 +2585,13 @@ mod tests {
             },
         );
         save_config(&path, &config).unwrap();
-        save_learned_status_pins(
+        save_learned_pins(
             &path,
             "default",
             vec![
-                (
-                    &original.profiles["default"].nodes[0],
-                    "learned".to_string(),
-                ),
-                (&original.profiles["default"].nodes[1], "stale".to_string()),
-                (&original.profiles["default"].nodes[2], "stale".to_string()),
+                ("one:4712".to_string(), "learned".to_string()),
+                ("two:4712".to_string(), "stale".to_string()),
+                ("removed:4712".to_string(), "stale".to_string()),
             ],
         )
         .unwrap();
@@ -1656,6 +2605,137 @@ mod tests {
         assert_eq!(nodes[0].fingerprint.as_deref(), Some("learned"));
         assert_eq!(nodes[1].fingerprint.as_deref(), Some("newer-pin"));
         assert_eq!(nodes[2].address, "three:4712");
+    }
+
+    #[test]
+    fn test_save_learned_pins_persists_multiple_pins() {
+        let dir = std::env::temp_dir().join(format!("brewmble_pins_multi_{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.yaml");
+        let mut config = Config::default();
+        config.profiles.get_mut("default").unwrap().nodes = vec![
+            NodeConfig {
+                name: Some("one".to_string()),
+                address: "one:4712".to_string(),
+                fingerprint: None,
+            },
+            NodeConfig {
+                name: Some("two".to_string()),
+                address: "two:4712".to_string(),
+                fingerprint: None,
+            },
+        ];
+        save_config(&path, &config).unwrap();
+
+        save_learned_pins(
+            &path,
+            "default",
+            vec![
+                ("two:4712".to_string(), "bb".to_string()),
+                ("one:4712".to_string(), "aa".to_string()),
+            ],
+        )
+        .unwrap();
+
+        let latest = load_config(&path).unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+        let nodes = &latest.profiles["default"].nodes;
+        assert_eq!(nodes[0].fingerprint.as_deref(), Some("aa"));
+        assert_eq!(nodes[1].fingerprint.as_deref(), Some("bb"));
+    }
+
+    #[test]
+    fn test_save_learned_pins_preserves_existing_pins() {
+        let dir =
+            std::env::temp_dir().join(format!("brewmble_pins_existing_{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.yaml");
+        let mut config = Config::default();
+        config.profiles.get_mut("default").unwrap().nodes = vec![
+            NodeConfig {
+                name: Some("one".to_string()),
+                address: "one:4712".to_string(),
+                fingerprint: Some("existing".to_string()),
+            },
+            NodeConfig {
+                name: Some("two".to_string()),
+                address: "two:4712".to_string(),
+                fingerprint: None,
+            },
+        ];
+        save_config(&path, &config).unwrap();
+
+        save_learned_pins(
+            &path,
+            "default",
+            vec![
+                ("one:4712".to_string(), "new".to_string()),
+                ("two:4712".to_string(), "learned".to_string()),
+            ],
+        )
+        .unwrap();
+
+        let latest = load_config(&path).unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+        let nodes = &latest.profiles["default"].nodes;
+        assert_eq!(nodes[0].fingerprint.as_deref(), Some("existing"));
+        assert_eq!(nodes[1].fingerprint.as_deref(), Some("learned"));
+    }
+
+    #[test]
+    fn test_save_learned_pins_absent_profile_is_no_op() {
+        let dir = std::env::temp_dir().join(format!("brewmble_pins_absent_{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.yaml");
+        let mut config = Config::default();
+        config.profiles.get_mut("default").unwrap().nodes = vec![NodeConfig {
+            name: Some("one".to_string()),
+            address: "one:4712".to_string(),
+            fingerprint: None,
+        }];
+        save_config(&path, &config).unwrap();
+
+        save_learned_pins(
+            &path,
+            "missing",
+            vec![("one:4712".to_string(), "aa".to_string())],
+        )
+        .unwrap();
+
+        let latest = load_config(&path).unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+        assert!(latest.profiles["default"].nodes[0].fingerprint.is_none());
+    }
+
+    #[test]
+    fn test_save_learned_pins_reports_error_without_replacing_config() {
+        let dir = std::env::temp_dir().join(format!("brewmble_pins_error_{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.yaml");
+        let mut config = Config::default();
+        config.profiles.get_mut("default").unwrap().nodes = vec![NodeConfig {
+            name: Some("one".to_string()),
+            address: "one:4712".to_string(),
+            fingerprint: None,
+        }];
+        save_config(&path, &config).unwrap();
+        let before = fs::read_to_string(&path).unwrap();
+
+        fs::create_dir(path.with_extension("tmp")).unwrap();
+        let err = save_learned_pins(
+            &path,
+            "default",
+            vec![("one:4712".to_string(), "aa".to_string())],
+        )
+        .unwrap_err();
+
+        let after = fs::read_to_string(&path).unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+        assert!(
+            err.to_string()
+                .contains("learned certificate pins were not saved")
+        );
+        assert_eq!(before, after);
     }
 
     #[test]
@@ -1933,53 +3013,85 @@ fn entry_tls(entry: &ResolvedService) -> String {
         .unwrap_or_default()
 }
 
-fn run_version(config: &mut Config, config_path: &Path) -> Result<(), Box<dyn Error>> {
-    let clients = pin::PinnedClients::load()?;
-    let mut tw = TabWriter::new(std::io::stdout());
+fn query_daemon_version(
+    node: &NodeConfig,
+    clients: &pin::PinnedClients,
+) -> Result<(String, Option<String>), String> {
+    let (client, outcome) = clients.connect(node).map_err(|e| e.to_string())?;
+    let learned = match outcome {
+        PinOutcome::Learned(fp) => Some(fp),
+        PinOutcome::Matched => None,
+    };
+
+    let url = resolve_url(&node.address);
+    let status_url = format!("{}{}", url, PATH_STATUS);
+    let response = client
+        .get(&status_url)
+        .send()
+        .map_err(|e| format!("connection failed: {e}"))?;
+
+    if !response.status().is_success() {
+        return Err(format!("HTTP error: {}", response.status()));
+    }
+
+    let status: StatusResponse = response
+        .json()
+        .map_err(|e| format!("failed to decode response: {e}"))?;
+
+    Ok((
+        status
+            .daemon_version
+            .unwrap_or_else(|| "Unknown".to_string()),
+        learned,
+    ))
+}
+
+fn run_version<W: io::Write>(
+    config: &mut Config,
+    config_path: &Path,
+    clients: &pin::PinnedClients,
+    writer: &mut W,
+) -> Result<(), Box<dyn Error>> {
+    let mut tw = TabWriter::new(writer);
     writeln!(tw, "COMPONENT\tVERSION")?;
     writeln!(tw, "CLI (local)\t{}", env!("CARGO_PKG_VERSION"))?;
 
     let active_profile = config.active_profile.clone();
-    if let Some(profile) = config.profiles.get(&active_profile).cloned() {
-        let mut pin_updated = false;
-        for node in &profile.nodes {
-            let (client, outcome) = match clients.connect(node) {
-                Ok(connection) => connection,
-                Err(e) => {
-                    eprintln!("error: {e}");
-                    continue;
+    let profile = config
+        .profiles
+        .get(&active_profile)
+        .cloned()
+        .unwrap_or_default();
+
+    let results = execute_parallel(&profile.nodes, |node| query_daemon_version(node, clients));
+
+    let mut learned_pins = Vec::new();
+    let mut any_failed = false;
+    for (node, result) in &results {
+        let name = node.name.as_deref().unwrap_or(&node.address);
+        match result {
+            Ok((version, learned)) => {
+                if let Some(fp) = learned {
+                    learned_pins.push((node.address.clone(), fp.clone()));
                 }
-            };
-            if let PinOutcome::Learned(fp) = outcome {
-                println!("Pinned {} {}", pin::node_name(node), fp);
-                update_node_fingerprint(config, &node.address, &fp);
-                pin_updated = true;
+                writeln!(tw, "{}\t{}", name, version)?;
             }
-
-            let url = resolve_url(&node.address);
-            let status_url = format!("{}{}", url, PATH_STATUS);
-            let request = client.get(&status_url);
-
-            let version = match request.send() {
-                Ok(resp) if resp.status().is_success() => match resp.json::<StatusResponse>() {
-                    Ok(sr) => sr.daemon_version.unwrap_or_else(|| "Unknown".to_string()),
-                    Err(_) => "Unknown (Parse Error)".to_string(),
-                },
-                Ok(resp) => format!("Error ({})", resp.status()),
-                Err(_) => "Unreachable".to_string(),
-            };
-
-            let name = node.name.as_deref().unwrap_or(&node.address);
-            writeln!(tw, "{}\t{}", name, version)?;
-        }
-
-        if pin_updated {
-            save_config(config_path, config)?;
+            Err(e) => {
+                any_failed = true;
+                writeln!(tw, "{}\tError: {}", name, e)?;
+            }
         }
     }
 
     tw.flush()?;
-    clients.finish()
+
+    save_learned_pins(config_path, &active_profile, learned_pins)?;
+
+    clients.finish()?;
+    if any_failed {
+        return Err("one or more version queries failed".into());
+    }
+    Ok(())
 }
 
 fn run_status(
@@ -2069,7 +3181,7 @@ fn run_status(
 
     let seen_targets = Arc::new(Mutex::new(HashSet::new()));
     let node_reports = Arc::new(Mutex::new(Vec::<(String, bool, NodeUpdates)>::new()));
-    let learned_pins = Mutex::new(Vec::new());
+    let learned_pins = Mutex::new(Vec::<(String, String)>::new());
 
     let pb = if native_supported {
         let pb = ProgressBar::new(0);
@@ -2124,7 +3236,10 @@ fn run_status(
                 let (status, message, details, failed, updates) = match clients.connect(node) {
                     Ok((client, outcome)) => {
                         if let (Some(saved), PinOutcome::Learned(fp)) = (saved_node, outcome) {
-                            learned_pins.lock().unwrap().push((saved, fp));
+                            learned_pins
+                                .lock()
+                                .unwrap()
+                                .push((saved.address.clone(), fp));
                         }
                         query_status(&client, &node.address)
                     }
@@ -2168,7 +3283,7 @@ fn run_status(
 
     pb.finish_and_clear();
 
-    save_learned_status_pins(
+    save_learned_pins(
         config_path,
         &active_profile_name,
         learned_pins.into_inner().unwrap(),
@@ -2488,6 +3603,56 @@ fn run_repin(name: &str, config: &mut Config, config_path: &Path) -> Result<(), 
     }
 }
 
+fn perform_node_operation(
+    node: &NodeConfig,
+    clients: &pin::PinnedClients,
+    reboot: bool,
+    dry_run: bool,
+) -> Result<(String, String, Option<Vec<String>>, Option<String>), String> {
+    let (client, outcome) = clients.connect(node).map_err(|e| e.to_string())?;
+    let learned = match outcome {
+        PinOutcome::Learned(fp) => Some(fp),
+        PinOutcome::Matched => None,
+    };
+
+    let url = resolve_url(&node.address);
+    let (status, body, updates) = if reboot {
+        let reboot_url = format!("{}{}", url, PATH_REBOOT);
+        let request = client
+            .post(&reboot_url)
+            .json(&brewmble_rest::RebootRequest::default());
+
+        match request.send() {
+            Ok(resp) => {
+                let status = resp.status().to_string();
+                let rr: RebootResponse = resp
+                    .json()
+                    .map_err(|e| format!("failed to decode response: {e}"))?;
+                (status, rr.message, None)
+            }
+            Err(err) => return Err(format!("connection failed: {err}")),
+        }
+    } else {
+        let upgrade_url = format!("{}{}", url, PATH_UPGRADE);
+        let request = client
+            .post(&upgrade_url)
+            .json(&brewmble_rest::UpgradeRequest { dry_run });
+
+        match request.send() {
+            Ok(resp) => {
+                let status = resp.status().to_string();
+                let ur: UpgradeResponse = resp
+                    .json()
+                    .map_err(|e| format!("failed to decode response: {e}"))?;
+                (status, ur.message, ur.updates)
+            }
+            Err(err) => return Err(format!("connection failed: {err}")),
+        }
+    };
+
+    Ok((status, body, updates, learned))
+}
+
 fn run_node(
     full_upgrade: bool,
     reboot: bool,
@@ -2497,101 +3662,146 @@ fn run_node(
     config: &mut Config,
     config_path: &Path,
 ) -> Result<(), Box<dyn Error>> {
+    validate_node_args(full_upgrade, reboot, dry_run, list)?;
+    let target_nodes = resolve_target_nodes(&nodes, config)?;
+    if target_nodes.is_empty() {
+        println!("No nodes found.");
+        return Ok(());
+    }
+    if list {
+        print_node_list(&target_nodes);
+        return Ok(());
+    }
+
+    let clients = pin::PinnedClients::load()?;
+    run_node_network(
+        reboot,
+        dry_run,
+        &target_nodes,
+        config,
+        config_path,
+        &mut io::stdout(),
+        &clients,
+    )
+}
+
+fn run_node_with_clients<W: io::Write>(
+    full_upgrade: bool,
+    reboot: bool,
+    dry_run: bool,
+    list: bool,
+    nodes: Vec<String>,
+    config: &mut Config,
+    config_path: &Path,
+    writer: &mut W,
+    clients: &pin::PinnedClients,
+) -> Result<(), Box<dyn Error>> {
+    validate_node_args(full_upgrade, reboot, dry_run, list)?;
+    let target_nodes = resolve_target_nodes(&nodes, config)?;
+    if target_nodes.is_empty() {
+        println!("No nodes found.");
+        return Ok(());
+    }
+    if list {
+        print_node_list(&target_nodes);
+        return Ok(());
+    }
+
+    run_node_network(
+        reboot,
+        dry_run,
+        &target_nodes,
+        config,
+        config_path,
+        writer,
+        clients,
+    )
+}
+
+fn validate_node_args(
+    full_upgrade: bool,
+    reboot: bool,
+    dry_run: bool,
+    list: bool,
+) -> Result<(), Box<dyn Error>> {
     if !full_upgrade && !reboot && !list {
         return Err(
             "either --full-upgrade (-u), --reboot (-r), or --list (-l) must be specified".into(),
         );
     }
-
     if dry_run && !full_upgrade {
         return Err("--dry-run can only be used with --full-upgrade".into());
     }
+    Ok(())
+}
 
-    let target_nodes: Vec<NodeConfig> = resolve_profile_nodes(&nodes, config)?
+fn resolve_target_nodes(
+    nodes: &[String],
+    config: &Config,
+) -> Result<Vec<NodeConfig>, Box<dyn Error>> {
+    Ok(resolve_profile_nodes(nodes, config)?
         .into_iter()
         .cloned()
-        .collect();
+        .collect())
+}
 
-    if target_nodes.is_empty() {
-        println!("No nodes found.");
-        return Ok(());
+fn print_node_list(target_nodes: &[NodeConfig]) {
+    for node in target_nodes {
+        let name = node.name.as_deref().unwrap_or(&node.address);
+        println!("{}", name);
     }
+}
 
-    if list {
-        for node in &target_nodes {
-            let name = node.name.as_deref().unwrap_or(&node.address);
-            println!("{}", name);
-        }
-        return Ok(());
-    }
-
-    let clients = pin::PinnedClients::load()?;
-    let mut tw = TabWriter::new(io::stdout());
+fn run_node_network<W: io::Write>(
+    reboot: bool,
+    dry_run: bool,
+    target_nodes: &[NodeConfig],
+    config: &Config,
+    config_path: &Path,
+    writer: &mut W,
+    clients: &pin::PinnedClients,
+) -> Result<(), Box<dyn Error>> {
+    let mut tw = TabWriter::new(writer);
     writeln!(tw, "NODE\tSTATUS")?;
 
-    for node in &target_nodes {
+    let active_profile = config.active_profile.clone();
+    let results = execute_parallel(target_nodes, |node| {
+        perform_node_operation(node, &clients, reboot, dry_run)
+    });
+
+    let mut learned_pins = Vec::new();
+    let mut any_failed = false;
+    for (node, result) in &results {
         let name = node.name.as_deref().unwrap_or(&node.address);
-        let (client, outcome) = match clients.connect(node) {
-            Ok(connection) => connection,
-            Err(err) => {
-                writeln!(tw, "{}\tPin verification failed: {}", name, err)?;
-                continue;
-            }
-        };
-        if let PinOutcome::Learned(fp) = outcome {
-            println!("Pinned {} {}", name, fp);
-            update_node_fingerprint(config, &node.address, &fp);
-            save_config(config_path, config)?;
-        }
-        let url = resolve_url(&node.address);
-
-        let (status, body, updates) = if reboot {
-            let reboot_url = format!("{}{}", url, PATH_REBOOT);
-            let request = client
-                .post(&reboot_url)
-                .json(&brewmble_rest::RebootRequest::default());
-
-            match request.send() {
-                Ok(resp) => {
-                    let status = resp.status().to_string();
-                    let rr: RebootResponse = resp.json().unwrap_or_else(|_| RebootResponse {
-                        message: "Unknown response".to_string(),
-                    });
-                    (status, rr.message, None)
+        match result {
+            Ok((status, body, updates, learned)) => {
+                if let Some(fp) = learned {
+                    learned_pins.push((node.address.clone(), fp.clone()));
                 }
-                Err(err) => (format!("Error: {}", err), "".to_string(), None),
-            }
-        } else {
-            let upgrade_url = format!("{}{}", url, PATH_UPGRADE);
-            let request = client
-                .post(&upgrade_url)
-                .json(&brewmble_rest::UpgradeRequest { dry_run });
-
-            match request.send() {
-                Ok(resp) => {
-                    let status = resp.status().to_string();
-                    let ur: UpgradeResponse = resp.json().unwrap_or_else(|_| UpgradeResponse {
-                        message: "Unknown response".to_string(),
-                        updates: None,
-                    });
-                    (status, ur.message, ur.updates)
+                writeln!(tw, "{}\t{}", name, status)?;
+                if !body.is_empty() {
+                    writeln!(tw, "\t{}", body.replace('\n', "\n\t"))?;
                 }
-                Err(err) => (format!("Error: {}", err), "".to_string(), None),
+                if let Some(upds) = updates {
+                    if !upds.is_empty() {
+                        writeln!(tw, "\tUpdates ({}): {}", upds.len(), upds.join(", "))?;
+                    }
+                }
             }
-        };
-
-        writeln!(tw, "{}\t{}", name, status)?;
-        if !body.is_empty() {
-            writeln!(tw, "\t{}", body.replace('\n', "\n\t"))?;
-        }
-        if let Some(upds) = updates {
-            if !upds.is_empty() {
-                writeln!(tw, "\tUpdates ({}): {}", upds.len(), upds.join(", "))?;
+            Err(e) => {
+                any_failed = true;
+                writeln!(tw, "{}\tError: {}", name, e)?;
             }
         }
     }
 
     tw.flush()?;
 
-    clients.finish()
+    save_learned_pins(config_path, &active_profile, learned_pins)?;
+
+    clients.finish()?;
+    if any_failed {
+        return Err("one or more node operations failed".into());
+    }
+    Ok(())
 }

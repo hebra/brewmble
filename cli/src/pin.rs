@@ -10,6 +10,7 @@ use std::fmt;
 use std::net::{Shutdown, TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 #[derive(Debug)]
 struct PinVerifier {
@@ -99,6 +100,21 @@ pub(crate) struct PinnedClients {
 }
 
 impl PinnedClients {
+    #[cfg(test)]
+    pub(crate) fn for_test(
+        ca_pem: String,
+        client_cert: (Vec<CertificateDer<'static>>, PrivateKeyDer<'static>),
+        timeout: std::time::Duration,
+    ) -> Self {
+        Self {
+            ca_pem,
+            client_cert,
+            timeout,
+            attempted: AtomicBool::new(false),
+            ready: AtomicBool::new(false),
+        }
+    }
+
     pub(crate) fn load() -> Result<Self, Box<dyn Error>> {
         let client_cert = load_client_cert().map_err(|err| {
             format!(
@@ -380,6 +396,289 @@ impl fmt::Display for PinOutcome {
 }
 
 #[cfg(test)]
+pub(crate) fn test_certs() -> (String, String, String, String, String) {
+    use rcgen::{
+        BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, KeyPair,
+        PKCS_ECDSA_P256_SHA256, SanType,
+    };
+    let ca_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
+    let mut ca_params = CertificateParams::new(Vec::<String>::new()).unwrap();
+    ca_params
+        .distinguished_name
+        .push(DnType::CommonName, "test-ca");
+    ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+
+    let issuer = rcgen::Issuer::new(
+        {
+            let mut p = CertificateParams::new(Vec::<String>::new()).unwrap();
+            p.distinguished_name.push(DnType::CommonName, "test-ca");
+            p.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+            p
+        },
+        ca_key,
+    );
+
+    let server_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
+    let mut server_params = CertificateParams::new(Vec::<String>::new()).unwrap();
+    server_params
+        .distinguished_name
+        .push(DnType::CommonName, "test-server");
+    server_params.subject_alt_names = vec![SanType::IpAddress(std::net::IpAddr::V4(
+        std::net::Ipv4Addr::LOCALHOST,
+    ))];
+    server_params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+    let server_cert = server_params.signed_by(&server_key, &issuer).unwrap();
+
+    let client_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
+    let mut client_params = CertificateParams::new(Vec::<String>::new()).unwrap();
+    client_params
+        .distinguished_name
+        .push(DnType::CommonName, "test-client");
+    client_params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
+    let client_cert = client_params.signed_by(&client_key, &issuer).unwrap();
+
+    (
+        ca_cert.pem(),
+        server_cert.pem(),
+        server_key.serialize_pem(),
+        client_cert.pem(),
+        client_key.serialize_pem(),
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn run_tls_server(
+    ca_pem: &str,
+    server_cert_pem: &str,
+    server_key_pem: &str,
+) -> (std::net::SocketAddr, std::thread::JoinHandle<usize>) {
+    use std::io::{Read, Write};
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let mut cert_reader = std::io::BufReader::new(server_cert_pem.as_bytes());
+    let certs: Vec<CertificateDer<'static>> = rustls_pemfile::certs(&mut cert_reader)
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    let mut key_reader = std::io::BufReader::new(server_key_pem.as_bytes());
+    let key = rustls_pemfile::private_key(&mut key_reader)
+        .unwrap()
+        .unwrap();
+
+    let mut roots = RootCertStore::empty();
+    let mut ca_reader = std::io::BufReader::new(ca_pem.as_bytes());
+    for cert in rustls_pemfile::certs(&mut ca_reader) {
+        roots.add(cert.unwrap()).unwrap();
+    }
+
+    let config = rustls::ServerConfig::builder()
+        .with_client_cert_verifier(
+            rustls::server::WebPkiClientVerifier::builder(Arc::new(roots))
+                .build()
+                .unwrap(),
+        )
+        .with_single_cert(certs, key)
+        .unwrap();
+    let config = Arc::new(config);
+
+    let worker = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
+        let mut conn = rustls::ServerConnection::new(config).unwrap();
+        let mut tls = rustls::Stream::new(&mut conn, &mut stream);
+        let mut buf = [0u8; 1024];
+        let bytes = tls.read(&mut buf).unwrap_or(0);
+        if bytes > 0 {
+            tls.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                .unwrap();
+            tls.flush().unwrap();
+        }
+        bytes
+    });
+
+    (addr, worker)
+}
+
+const DEFAULT_TLS_RESPONSE: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+
+#[cfg(test)]
+pub(crate) fn run_tls_server_with_count(
+    ca_pem: &str,
+    server_cert_pem: &str,
+    server_key_pem: &str,
+    count: usize,
+) -> (std::net::SocketAddr, std::thread::JoinHandle<Vec<usize>>) {
+    run_tls_server_with_count_and_delay(
+        ca_pem,
+        server_cert_pem,
+        server_key_pem,
+        count,
+        Duration::ZERO,
+        DEFAULT_TLS_RESPONSE,
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn run_tls_server_with_count_and_delay(
+    ca_pem: &str,
+    server_cert_pem: &str,
+    server_key_pem: &str,
+    count: usize,
+    delay: Duration,
+    response: &[u8],
+) -> (std::net::SocketAddr, std::thread::JoinHandle<Vec<usize>>) {
+    use std::io::{Read, Write};
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let response = response.to_vec();
+
+    let mut cert_reader = std::io::BufReader::new(server_cert_pem.as_bytes());
+    let certs: Vec<CertificateDer<'static>> = rustls_pemfile::certs(&mut cert_reader)
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    let mut key_reader = std::io::BufReader::new(server_key_pem.as_bytes());
+    let key = rustls_pemfile::private_key(&mut key_reader)
+        .unwrap()
+        .unwrap();
+
+    let mut roots = RootCertStore::empty();
+    let mut ca_reader = std::io::BufReader::new(ca_pem.as_bytes());
+    for cert in rustls_pemfile::certs(&mut ca_reader) {
+        roots.add(cert.unwrap()).unwrap();
+    }
+
+    let config = rustls::ServerConfig::builder()
+        .with_client_cert_verifier(
+            rustls::server::WebPkiClientVerifier::builder(Arc::new(roots))
+                .build()
+                .unwrap(),
+        )
+        .with_single_cert(certs, key)
+        .unwrap();
+    let config = Arc::new(config);
+
+    let worker = std::thread::spawn(move || {
+        let mut bytes_read = Vec::with_capacity(count);
+        for _ in 0..count {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                .unwrap();
+            if !delay.is_zero() {
+                std::thread::sleep(delay);
+            }
+            let mut conn = rustls::ServerConnection::new(config.clone()).unwrap();
+            let mut tls = rustls::Stream::new(&mut conn, &mut stream);
+            let mut buf = [0u8; 1024];
+            let bytes = tls.read(&mut buf).unwrap_or(0);
+            if bytes > 0 {
+                if !delay.is_zero() {
+                    std::thread::sleep(delay);
+                }
+                tls.write_all(&response).unwrap();
+                tls.flush().unwrap();
+            }
+            bytes_read.push(bytes);
+        }
+        bytes_read
+    });
+
+    (addr, worker)
+}
+
+#[cfg(test)]
+pub(crate) fn run_tls_request_recorder(
+    ca_pem: &str,
+    server_cert_pem: &str,
+    server_key_pem: &str,
+    count: usize,
+) -> (std::net::SocketAddr, std::thread::JoinHandle<Vec<String>>) {
+    use std::io::{Read, Write};
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let mut cert_reader = std::io::BufReader::new(server_cert_pem.as_bytes());
+    let certs: Vec<CertificateDer<'static>> = rustls_pemfile::certs(&mut cert_reader)
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    let mut key_reader = std::io::BufReader::new(server_key_pem.as_bytes());
+    let key = rustls_pemfile::private_key(&mut key_reader)
+        .unwrap()
+        .unwrap();
+
+    let mut roots = RootCertStore::empty();
+    let mut ca_reader = std::io::BufReader::new(ca_pem.as_bytes());
+    for cert in rustls_pemfile::certs(&mut ca_reader) {
+        roots.add(cert.unwrap()).unwrap();
+    }
+
+    let config = rustls::ServerConfig::builder()
+        .with_client_cert_verifier(
+            rustls::server::WebPkiClientVerifier::builder(Arc::new(roots))
+                .build()
+                .unwrap(),
+        )
+        .with_single_cert(certs, key)
+        .unwrap();
+    let config = Arc::new(config);
+
+    let response_body = br#"{"message":"ok","updates":[]}"#;
+    let response = format!(
+        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{}",
+        response_body.len(),
+        String::from_utf8_lossy(response_body)
+    );
+
+    let worker = std::thread::spawn(move || {
+        let mut bodies = Vec::with_capacity(count);
+        for _ in 0..count {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut conn = rustls::ServerConnection::new(config.clone()).unwrap();
+            let mut tls = rustls::Stream::new(&mut conn, &mut stream);
+            let mut buf = [0u8; 4096];
+            let bytes = tls.read(&mut buf).unwrap_or(0);
+            if bytes > 0 {
+                let request = String::from_utf8_lossy(&buf[..bytes]);
+                let body = request.split("\r\n\r\n").nth(1).unwrap_or("").to_string();
+                tls.write_all(response.as_bytes()).unwrap();
+                tls.flush().unwrap();
+                bodies.push(body);
+            } else {
+                bodies.push(String::new());
+            }
+        }
+        bodies
+    });
+
+    (addr, worker)
+}
+
+#[cfg(test)]
+pub(crate) fn load_client_cert_from_pem(
+    cert_pem: &str,
+    key_pem: &str,
+) -> (Vec<CertificateDer<'static>>, PrivateKeyDer<'static>) {
+    let mut cert_reader = std::io::BufReader::new(cert_pem.as_bytes());
+    let certs: Vec<CertificateDer<'static>> = rustls_pemfile::certs(&mut cert_reader)
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    let mut key_reader = std::io::BufReader::new(key_pem.as_bytes());
+    let key = rustls_pemfile::private_key(&mut key_reader)
+        .unwrap()
+        .unwrap();
+    (certs, key)
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -460,127 +759,6 @@ mod tests {
         assert!(msg.contains("expected aa:bb"));
         assert!(msg.contains("got cc:dd"));
         assert!(msg.contains("brewmble node --repin node1"));
-    }
-
-    fn test_certs() -> (String, String, String, String, String) {
-        use rcgen::{
-            BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, KeyPair,
-            PKCS_ECDSA_P256_SHA256, SanType,
-        };
-        let ca_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
-        let mut ca_params = CertificateParams::new(Vec::<String>::new()).unwrap();
-        ca_params
-            .distinguished_name
-            .push(DnType::CommonName, "test-ca");
-        ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-        let ca_cert = ca_params.self_signed(&ca_key).unwrap();
-
-        let issuer = rcgen::Issuer::new(
-            {
-                let mut p = CertificateParams::new(Vec::<String>::new()).unwrap();
-                p.distinguished_name.push(DnType::CommonName, "test-ca");
-                p.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-                p
-            },
-            ca_key,
-        );
-
-        let server_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
-        let mut server_params = CertificateParams::new(Vec::<String>::new()).unwrap();
-        server_params
-            .distinguished_name
-            .push(DnType::CommonName, "test-server");
-        server_params.subject_alt_names = vec![SanType::IpAddress(std::net::IpAddr::V4(
-            std::net::Ipv4Addr::LOCALHOST,
-        ))];
-        server_params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
-        let server_cert = server_params.signed_by(&server_key, &issuer).unwrap();
-
-        let client_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
-        let mut client_params = CertificateParams::new(Vec::<String>::new()).unwrap();
-        client_params
-            .distinguished_name
-            .push(DnType::CommonName, "test-client");
-        client_params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
-        let client_cert = client_params.signed_by(&client_key, &issuer).unwrap();
-
-        (
-            ca_cert.pem(),
-            server_cert.pem(),
-            server_key.serialize_pem(),
-            client_cert.pem(),
-            client_key.serialize_pem(),
-        )
-    }
-
-    fn run_tls_server(
-        ca_pem: &str,
-        server_cert_pem: &str,
-        server_key_pem: &str,
-    ) -> (std::net::SocketAddr, std::thread::JoinHandle<usize>) {
-        use std::io::{Read, Write};
-
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-
-        let mut cert_reader = std::io::BufReader::new(server_cert_pem.as_bytes());
-        let certs: Vec<CertificateDer<'static>> = rustls_pemfile::certs(&mut cert_reader)
-            .collect::<Result<Vec<_>, _>>()
-            .unwrap();
-        let mut key_reader = std::io::BufReader::new(server_key_pem.as_bytes());
-        let key = rustls_pemfile::private_key(&mut key_reader)
-            .unwrap()
-            .unwrap();
-
-        let mut roots = RootCertStore::empty();
-        let mut ca_reader = std::io::BufReader::new(ca_pem.as_bytes());
-        for cert in rustls_pemfile::certs(&mut ca_reader) {
-            roots.add(cert.unwrap()).unwrap();
-        }
-
-        let config = rustls::ServerConfig::builder()
-            .with_client_cert_verifier(
-                rustls::server::WebPkiClientVerifier::builder(Arc::new(roots))
-                    .build()
-                    .unwrap(),
-            )
-            .with_single_cert(certs, key)
-            .unwrap();
-        let config = Arc::new(config);
-
-        let worker = std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            stream
-                .set_read_timeout(Some(std::time::Duration::from_secs(5)))
-                .unwrap();
-            let mut conn = rustls::ServerConnection::new(config).unwrap();
-            let mut tls = rustls::Stream::new(&mut conn, &mut stream);
-            let mut buf = [0u8; 1024];
-            let bytes = tls.read(&mut buf).unwrap_or(0);
-            if bytes > 0 {
-                tls.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
-                    .unwrap();
-                tls.flush().unwrap();
-            }
-            bytes
-        });
-
-        (addr, worker)
-    }
-
-    fn load_client_cert_from_pem(
-        cert_pem: &str,
-        key_pem: &str,
-    ) -> (Vec<CertificateDer<'static>>, PrivateKeyDer<'static>) {
-        let mut cert_reader = std::io::BufReader::new(cert_pem.as_bytes());
-        let certs: Vec<CertificateDer<'static>> = rustls_pemfile::certs(&mut cert_reader)
-            .collect::<Result<Vec<_>, _>>()
-            .unwrap();
-        let mut key_reader = std::io::BufReader::new(key_pem.as_bytes());
-        let key = rustls_pemfile::private_key(&mut key_reader)
-            .unwrap()
-            .unwrap();
-        (certs, key)
     }
 
     #[test]
