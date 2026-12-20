@@ -12,4 +12,4 @@ For instructions on running the `brewmbled` daemon as a background service on ma
 
 ## Sudo Configuration
 
-For instructions on configuring sudo for the `brewmbled` daemon, please refer to the [Daemon README](../daemon/README.md#sudo-configuration).
+For instructions on configuring sudo for the `brewmbled` daemon, please refer to the [Daemon README](../daemon/README.md#sudo-configuration). A ready-to-install template is in [brewmbled.sudoers.sample](brewmbled.sudoers.sample).

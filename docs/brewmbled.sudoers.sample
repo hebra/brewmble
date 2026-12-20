@@ -1,0 +1,20 @@
+# Sudoers rules for the Brewmble daemon on Linux.
+#
+# Install as /etc/sudoers.d/brewmble:
+#   sudo install -o root -g root -m 440 brewmbled.sudoers.sample /etc/sudoers.d/brewmble
+#   sudo visudo -cf /etc/sudoers.d/brewmble
+#
+# Sudoers matches the resolved binary path and arguments exactly. Adjust the
+# paths if your distribution installs apt-get or systemctl elsewhere.
+#
+# apt-get entries cover update checks, simulated upgrades, full upgrades,
+# and post-upgrade cleanup. Reboot entries are only needed when
+# features.allow_reboot is enabled.
+
+brewmble ALL=(root) NOPASSWD: /usr/bin/apt-get update
+brewmble ALL=(root) NOPASSWD: /usr/bin/apt-get -s dist-upgrade
+brewmble ALL=(root) NOPASSWD: /usr/bin/apt-get dist-upgrade -y -o Dpkg\:\:Options\:\:=--force-confdef -o Dpkg\:\:Options\:\:=--force-confold
+brewmble ALL=(root) NOPASSWD: /usr/bin/apt-get autoclean
+brewmble ALL=(root) NOPASSWD: /usr/bin/apt-get autoremove -y
+brewmble ALL=(root) NOPASSWD: /usr/bin/systemctl reboot
+brewmble ALL=(root) NOPASSWD: /usr/sbin/reboot

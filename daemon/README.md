@@ -245,6 +245,14 @@ The `brewmbled` daemon runs as the `brewmble` user but needs to perform package 
 
 1. **Create a sudoers file**:
    It is recommended to create a separate file in `/etc/sudoers.d/`:
+   The same rule is available as a template in `docs/brewmbled.sudoers.sample`:
+
+   ```bash
+   sudo install -o root -g root -m 440 docs/brewmbled.sudoers.sample /etc/sudoers.d/brewmble
+   sudo visudo -cf /etc/sudoers.d/brewmble
+   ```
+
+   Or create the file manually:
    ```bash
    sudo nano /etc/sudoers.d/brewmble
    ```
