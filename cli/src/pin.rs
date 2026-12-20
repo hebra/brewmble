@@ -10,7 +10,6 @@ use std::fmt;
 use std::net::{Shutdown, TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 #[derive(Debug)]
 struct PinVerifier {
@@ -21,7 +20,12 @@ struct PinVerifier {
 
 impl PinVerifier {
     fn new(roots: RootCertStore, expected: Option<String>) -> Result<Self, Box<dyn Error>> {
-        let inner = rustls::client::WebPkiServerVerifier::builder(Arc::new(roots)).build()?;
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let inner = rustls::client::WebPkiServerVerifier::builder_with_provider(
+            Arc::new(roots),
+            provider,
+        )
+        .build()?;
         Ok(Self {
             inner,
             expected,
@@ -259,7 +263,9 @@ fn tls_config(
     verifier: Arc<PinVerifier>,
     client_cert: (Vec<CertificateDer<'static>>, PrivateKeyDer<'static>),
 ) -> Result<ClientConfig, rustls::Error> {
-    ClientConfig::builder()
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()?
         .dangerous()
         .with_custom_certificate_verifier(verifier)
         .with_client_auth_cert(client_cert.0, client_cert.1)
@@ -473,9 +479,12 @@ pub(crate) fn run_tls_server(
         roots.add(cert.unwrap()).unwrap();
     }
 
-    let config = rustls::ServerConfig::builder()
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let config = rustls::ServerConfig::builder_with_provider(provider.clone())
+        .with_safe_default_protocol_versions()
+        .unwrap()
         .with_client_cert_verifier(
-            rustls::server::WebPkiClientVerifier::builder(Arc::new(roots))
+            rustls::server::WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider)
                 .build()
                 .unwrap(),
         )
@@ -503,6 +512,7 @@ pub(crate) fn run_tls_server(
     (addr, worker)
 }
 
+#[cfg(test)]
 const DEFAULT_TLS_RESPONSE: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
 
 #[cfg(test)]
@@ -517,7 +527,7 @@ pub(crate) fn run_tls_server_with_count(
         server_cert_pem,
         server_key_pem,
         count,
-        Duration::ZERO,
+        std::time::Duration::ZERO,
         DEFAULT_TLS_RESPONSE,
     )
 }
@@ -528,7 +538,7 @@ pub(crate) fn run_tls_server_with_count_and_delay(
     server_cert_pem: &str,
     server_key_pem: &str,
     count: usize,
-    delay: Duration,
+    delay: std::time::Duration,
     response: &[u8],
 ) -> (std::net::SocketAddr, std::thread::JoinHandle<Vec<usize>>) {
     use std::io::{Read, Write};
@@ -552,9 +562,12 @@ pub(crate) fn run_tls_server_with_count_and_delay(
         roots.add(cert.unwrap()).unwrap();
     }
 
-    let config = rustls::ServerConfig::builder()
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let config = rustls::ServerConfig::builder_with_provider(provider.clone())
+        .with_safe_default_protocol_versions()
+        .unwrap()
         .with_client_cert_verifier(
-            rustls::server::WebPkiClientVerifier::builder(Arc::new(roots))
+            rustls::server::WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider)
                 .build()
                 .unwrap(),
         )
@@ -618,9 +631,12 @@ pub(crate) fn run_tls_request_recorder(
         roots.add(cert.unwrap()).unwrap();
     }
 
-    let config = rustls::ServerConfig::builder()
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let config = rustls::ServerConfig::builder_with_provider(provider.clone())
+        .with_safe_default_protocol_versions()
+        .unwrap()
         .with_client_cert_verifier(
-            rustls::server::WebPkiClientVerifier::builder(Arc::new(roots))
+            rustls::server::WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider)
                 .build()
                 .unwrap(),
         )
@@ -640,7 +656,7 @@ pub(crate) fn run_tls_request_recorder(
         for _ in 0..count {
             let (mut stream, _) = listener.accept().unwrap();
             stream
-                .set_read_timeout(Some(Duration::from_secs(5)))
+                .set_read_timeout(Some(std::time::Duration::from_secs(5)))
                 .unwrap();
             let mut conn = rustls::ServerConnection::new(config.clone()).unwrap();
             let mut tls = rustls::Stream::new(&mut conn, &mut stream);
@@ -763,7 +779,7 @@ mod tests {
 
     #[test]
     fn test_failed_probe_sends_no_http_request() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let (ca_pem, server_cert, server_key, client_cert, client_key) = test_certs();
         let (addr, server) = run_tls_server(&ca_pem, &server_cert, &server_key);
         let node = crate::NodeConfig {
@@ -789,7 +805,7 @@ mod tests {
 
     #[test]
     fn test_http_connection_enforces_pin() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let (ca_pem, server_cert, server_key, client_cert, client_key) = test_certs();
         for (fingerprint, matches) in [
             (format_fingerprint(b"different certificate"), false),
@@ -811,7 +827,7 @@ mod tests {
 
     #[test]
     fn test_client_batch_fails_only_when_every_target_is_skipped() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let (ca_pem, server_cert, server_key, client_cert, client_key) = test_certs();
         let clients = PinnedClients {
             ca_pem,
@@ -842,7 +858,7 @@ mod tests {
 
     #[test]
     fn test_fetch_fingerprint_times_out_on_stalled_handshake() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -895,7 +911,7 @@ mod tests {
 
     #[test]
     fn test_fetch_fingerprint_fallback_to_second_address() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 
         let (ca_pem, server_cert_pem, server_key_pem, client_cert_pem, client_key_pem) =
             test_certs();
@@ -927,7 +943,7 @@ mod tests {
 
     #[test]
     fn test_fetch_fingerprint_fails_when_all_addresses_fail() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 
         let (ca_pem, _, _, client_cert_pem, client_key_pem) = test_certs();
         let (certs, key) = load_client_cert_from_pem(&client_cert_pem, &client_key_pem);

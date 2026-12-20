@@ -323,7 +323,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .with(tracing_subscriber::fmt::layer().with_ansi(true))
         .init();
 
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 
     let cli = Cli::parse();
     if cli.version {
@@ -1022,8 +1022,14 @@ pub(crate) fn load_tls_config(
     let daemon_key = rustls_pemfile::private_key(&mut key_pem.as_bytes())?
         .ok_or("daemon key file is empty or unparseable")?;
 
-    let client_verifier = rustls::server::WebPkiClientVerifier::builder(Arc::new(roots)).build()?;
-    let mut config = rustls::ServerConfig::builder()
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let client_verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
+        Arc::new(roots),
+        provider.clone(),
+    )
+    .build()?;
+    let mut config = rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()?
         .with_client_cert_verifier(client_verifier)
         .with_single_cert(daemon_certs, daemon_key)?;
     config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
@@ -2757,7 +2763,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_mtls_integration() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 
         let dir = tempfile::tempdir().unwrap();
 
@@ -2956,7 +2962,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_mtls_accepts_allowed_clients_from_all_ca_bundle_certificates() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 
         let dir = tempfile::tempdir().unwrap();
         let (current_ca, current_key) = generate_test_ca("current-ca");

@@ -13,7 +13,7 @@ use std::fmt::Write as _;
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tabwriter::TabWriter;
@@ -474,7 +474,7 @@ enum ProfileCommands {
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let cli = Cli::parse();
     if cli.version {
         println!("brewmble {}", env!("CARGO_PKG_VERSION"));
@@ -869,6 +869,7 @@ fn run_discover(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicUsize;
 
     fn status_response(updates: &[&str], checking: bool) -> StatusResponse {
         StatusResponse {
@@ -1695,7 +1696,7 @@ mod tests {
 
     #[test]
     fn test_parallel_pin_mismatch_fails_without_request() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let (ca_pem, server_cert, server_key, client_cert, client_key) = pin::test_certs();
         let (addr1, server1) =
             pin::run_tls_server_with_count(&ca_pem, &server_cert, &server_key, 1);
@@ -1749,7 +1750,7 @@ mod tests {
 
     #[test]
     fn test_parallel_untrusted_cert_fails_without_request() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let (ca1_pem, trusted_cert, trusted_key, client_cert, client_key) = pin::test_certs();
         let (ca2_pem, untrusted_cert, untrusted_key, _, _) = pin::test_certs();
 
@@ -1821,7 +1822,7 @@ mod tests {
 
     #[test]
     fn test_run_version_renders_in_selection_order() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let (ca_pem, server_cert, server_key, client_cert, client_key) = pin::test_certs();
         let response = status_response_body("1.0.0");
 
@@ -1881,7 +1882,7 @@ mod tests {
 
     #[test]
     fn test_run_version_aggregates_failures() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let (ca_pem, server_cert, server_key, client_cert, client_key) = pin::test_certs();
         let response = status_response_body("1.0.0");
 
@@ -1939,7 +1940,7 @@ mod tests {
 
     #[test]
     fn test_run_version_all_success() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let (ca_pem, server_cert, server_key, client_cert, client_key) = pin::test_certs();
         let response = status_response_body("2.0.0");
 
@@ -2003,7 +2004,7 @@ mod tests {
 
     #[test]
     fn test_run_version_all_pin_failed() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let (ca_pem, server_cert, server_key, client_cert, client_key) = pin::test_certs();
 
         let (addr1, server1) =
@@ -2048,7 +2049,7 @@ mod tests {
 
     #[test]
     fn test_run_version_save_failure_reports_unsaved_pins() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let (ca_pem, server_cert, server_key, client_cert, client_key) = pin::test_certs();
         let response = status_response_body("1.0.0");
 
@@ -2108,7 +2109,7 @@ mod tests {
 
     #[test]
     fn test_run_node_upgrade_request_contract() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let (ca_pem, server_cert, server_key, client_cert, client_key) = pin::test_certs();
 
         let (addr1, recorder1) =
@@ -2168,7 +2169,7 @@ mod tests {
 
     #[test]
     fn test_run_node_dry_run_request_contract() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let (ca_pem, server_cert, server_key, client_cert, client_key) = pin::test_certs();
 
         let (addr, recorder) = pin::run_tls_request_recorder(&ca_pem, &server_cert, &server_key, 2);
@@ -2211,7 +2212,7 @@ mod tests {
 
     #[test]
     fn test_run_node_reboot_request_contract() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let (ca_pem, server_cert, server_key, client_cert, client_key) = pin::test_certs();
 
         let (addr, recorder) = pin::run_tls_request_recorder(&ca_pem, &server_cert, &server_key, 2);
@@ -2254,7 +2255,7 @@ mod tests {
 
     #[test]
     fn test_run_node_renders_in_selection_order() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let (ca_pem, server_cert, server_key, client_cert, client_key) = pin::test_certs();
 
         let (addr1, server1) = pin::run_tls_request_recorder(&ca_pem, &server_cert, &server_key, 2);
@@ -2308,7 +2309,7 @@ mod tests {
 
     #[test]
     fn test_run_node_partial_failure() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let (ca_pem, server_cert, server_key, client_cert, client_key) = pin::test_certs();
 
         let (good_addr, good_server) =
@@ -2369,7 +2370,7 @@ mod tests {
 
     #[test]
     fn test_run_node_malformed_response_fails() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let (ca_pem, server_cert, server_key, client_cert, client_key) = pin::test_certs();
 
         let (addr, server) = pin::run_tls_server_with_count_and_delay(
@@ -2419,7 +2420,7 @@ mod tests {
 
     #[test]
     fn test_run_node_save_failure_reports_unsaved_pins() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let (ca_pem, server_cert, server_key, client_cert, client_key) = pin::test_certs();
 
         let (addr, server) = pin::run_tls_request_recorder(&ca_pem, &server_cert, &server_key, 2);
@@ -2470,7 +2471,7 @@ mod tests {
 
     #[test]
     fn test_run_node_all_pin_failed() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let (ca_pem, server_cert, server_key, client_cert, client_key) = pin::test_certs();
 
         let (addr1, server1) =
@@ -3685,6 +3686,7 @@ fn run_node(
     )
 }
 
+#[cfg(test)]
 fn run_node_with_clients<W: io::Write>(
     full_upgrade: bool,
     reboot: bool,

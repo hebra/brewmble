@@ -130,7 +130,7 @@ fn validate_certificate_pair(
     rustls::sign::CertifiedKey::from_der(
         vec![cert.clone()],
         key,
-        &rustls::crypto::ring::default_provider(),
+        &rustls::crypto::aws_lc_rs::default_provider(),
     )
     .map_err(|_| format!("{label} certificate and private key do not match"))?;
     Ok(cert)
