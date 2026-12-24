@@ -15,6 +15,10 @@ ExecReload=/bin/kill -HUP $MAINPID
 Restart=on-failure
 User=brewmble
 
+# Set DEBIAN_FRONTEND to noninteractive so apt-get doesn't try to use
+# interactive debconf frontends when running without a controlling terminal.
+Environment=DEBIAN_FRONTEND=noninteractive
+
 # Logging filter for the daemon (e.g., info, debug).
 # Default is brewmbled=info,tower_http=debug,axum::rejection=trace.
 # Environment=RUST_LOG=brewmbled=info
